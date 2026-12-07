@@ -1,6 +1,6 @@
-# Contributing to AGYMCP
+# Contributing to agy-mcp
 
-Thanks for your interest in contributing to **AGYMCP**!
+Thanks for your interest in contributing to **`agy-mcp`**!
 
 ## Getting Started
 

@@ -9,7 +9,7 @@
 
 ## Built-in Safety Controls
 
-AGYMCP bridges remote MCP clients (such as Gemini Web) to your local Windows machine and Antigravity CLI. It includes multiple defense-in-depth safeguards:
+`agy-mcp` bridges remote MCP clients (such as Gemini Web) to your local Windows machine and Antigravity CLI. It includes multiple defense-in-depth safeguards:
 
 - **OAuth 2.1 + PKCE & Client Access Control**: Authenticated remote sessions with per-client folder restrictions and role enforcement.
 - **Filesystem Containment**: Blocks access to `C:\Windows`, `Program Files`, and browser/credential directories.
