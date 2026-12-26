@@ -478,7 +478,9 @@ describe('Streamable HTTP MCP Bridge E2E', () => {
   });
 
   it('completes OAuth 2.1 DCR + PKCE S256 consent + token exchange, connects official MCP Client over StreamableHTTP, lists all 60 tools, and executes tools', async () => {
-    const { baseUrl, workspaceDir, approvalSecret } = await startTestBridgeServer();
+    const { baseUrl, workspaceDir, approvalSecret } = await startTestBridgeServer({
+      AGY_STRICT_VISIBLE_MODE: 'false',
+    });
 
     const { tokens } = await performFullOAuthPkceFlow({
       baseUrl,
@@ -618,7 +620,9 @@ describe('Streamable HTTP MCP Bridge E2E', () => {
   });
 
   it('supports official SDK StreamableHTTPClientTransport OAuthClientProvider discovery + finishAuth handshake', async () => {
-    const { baseUrl, approvalSecret } = await startTestBridgeServer();
+    const { baseUrl, approvalSecret } = await startTestBridgeServer({
+      AGY_STRICT_VISIBLE_MODE: 'false',
+    });
     const redirectUrl = new URL('http://127.0.0.1:6275/callback');
 
     let storedClientInfo: OAuthClientInformationMixed | undefined;
