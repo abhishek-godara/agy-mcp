@@ -69,6 +69,7 @@ try {
 }
 catch {
     # not active yet
+    Write-Verbose "Antigravity CDP not active yet at ${versionUrl}: $($_.Exception.Message)"
 }
 
 $candidates = @()

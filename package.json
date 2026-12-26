@@ -12,6 +12,7 @@
   "scripts": {
     "build": "tsc && node scripts/build-gui-helper.mjs",
     "dev": "tsx watch src/index.ts",
+    "lint:ps": "pwsh -NoProfile -File scripts/lint-powershell.ps1",
     "start": "node dist/index.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

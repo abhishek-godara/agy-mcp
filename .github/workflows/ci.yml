@@ -29,5 +29,14 @@ jobs:
       - name: Strict TypeScript check
         run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 
+      - name: Lint PowerShell scripts
+        shell: pwsh
+        run: |
+          $requiredVersion = '1.25.0'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]$requiredVersion })) {
+            Install-Module -Name PSScriptAnalyzer -RequiredVersion $requiredVersion -Scope CurrentUser -Force -Repository PSGallery
+          }
+          npm run lint:ps
+
       - name: Run test suite
         run: npm test

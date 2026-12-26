@@ -72,7 +72,12 @@ function Get-KillState {
 }
 
 function Set-KillState {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([bool]$Paused, [string]$Why)
+    $action = if ($Paused) { 'Pause kill switch' } else { 'Resume kill switch' }
+    if (-not $PSCmdlet.ShouldProcess($statePath, $action)) {
+        return
+    }
     if (-not (Test-Path -LiteralPath $dataDir)) {
         New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
     }

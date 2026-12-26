@@ -37,13 +37,13 @@ $DataDir = if ($env:DATA_DIR) { $env:DATA_DIR } else { Join-Path $RepoRoot 'data
 $LogsDir = if ($env:AUDIT_LOG_DIR) { $env:AUDIT_LOG_DIR } else { Join-Path $RepoRoot 'logs' }
 $PolicyPath = Join-Path $DataDir 'access-policy.json'
 
-function Ensure-Directory([string]$DirPath) {
+function Initialize-Directory([string]$DirPath) {
   if (-not (Test-Path -LiteralPath $DirPath)) {
     New-Item -ItemType Directory -Path $DirPath -Force | Out-Null
   }
 }
 
-function Load-PolicyStore {
+function Get-PolicyStore {
   if (-not (Test-Path -LiteralPath $PolicyPath)) {
     return [ordered]@{
       defaultPolicy = 'open'
@@ -100,7 +100,7 @@ function Load-PolicyStore {
 }
 
 function Save-PolicyStore($Store) {
-  Ensure-Directory $DataDir
+  Initialize-Directory $DataDir
   $tmpPath = "$PolicyPath.tmp.$PID"
   $json = $Store | ConvertTo-Json -Depth 10
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -109,11 +109,14 @@ function Save-PolicyStore($Store) {
   try {
     $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     & icacls.exe $PolicyPath /inheritance:r /grant:r "*${sid}:F" 2>&1 | Out-Null
-  } catch {}
+  } catch {
+    # Best-effort on non-NTFS filesystems
+    Write-Verbose "Skipping ACL tightening for '$PolicyPath': $($_.Exception.Message)"
+  }
 }
 
 function Write-ExchangeAudit([string]$Action, [string]$Outcome, [string]$TargetClient, [string]$TargetAccount) {
-  Ensure-Directory $LogsDir
+  Initialize-Directory $LogsDir
   $now = (Get-Date).ToUniversalTime()
   $stamp = $now.ToString('yyyy-MM-dd')
   $file = Join-Path $LogsDir "exchanges-$stamp.jsonl"
@@ -133,7 +136,7 @@ function Write-ExchangeAudit([string]$Action, [string]$Outcome, [string]$TargetC
   [System.IO.File]::AppendAllText($file, "$line`n", $utf8NoBom)
 }
 
-function Parse-FolderList([string]$RawFolders) {
+function Resolve-FolderList([string]$RawFolders) {
   if ([string]::IsNullOrWhiteSpace($RawFolders)) {
     return @()
   }
@@ -200,7 +203,7 @@ function Parse-FolderList([string]$RawFolders) {
   return $out.ToArray()
 }
 
-function Parse-AccountList([string]$RawAccounts) {
+function Resolve-AccountList([string]$RawAccounts) {
   if ([string]::IsNullOrWhiteSpace($RawAccounts)) {
     return @()
   }
@@ -217,7 +220,7 @@ function Parse-AccountList([string]$RawAccounts) {
 }
 
 $didMutate = $false
-$store = Load-PolicyStore
+$store = Get-PolicyStore
 
 if ($EnforceDefault) {
   $store.defaultPolicy = 'first_admin_restrict_others'
@@ -239,7 +242,7 @@ if ($SetAdmin) {
   $id = $SetAdmin.Trim()
   $nowIso = (Get-Date).ToUniversalTime().ToString('o')
   $existing = if ($store.clients.Contains($id)) { $store.clients[$id] } else { $null }
-  $parsedFolders = if ($Folders) { Parse-FolderList $Folders } elseif ($existing) { $existing.allowedFolders } else { @() }
+  $parsedFolders = if ($Folders) { Resolve-FolderList $Folders } elseif ($existing) { $existing.allowedFolders } else { @() }
   $rule = [ordered]@{
     clientId = $id
     role = 'admin'
@@ -268,7 +271,7 @@ if ($Assign) {
     throw "-Assign requires -Folders '<path1>;<path2>'"
   }
   $id = $ClientId.Trim()
-  $folderArr = Parse-FolderList $Folders
+  $folderArr = Resolve-FolderList $Folders
   if ($folderArr.Count -eq 0) {
     throw "No valid folder paths parsed from -Folders."
   }
@@ -283,7 +286,7 @@ if ($Assign) {
   }
   if ($Label) { $rule['label'] = $Label.Trim() } elseif ($existing -and $existing['label']) { $rule['label'] = $existing['label'] }
   if ($Email) { $rule['email'] = $Email.Trim() } elseif ($existing -and $existing['email']) { $rule['email'] = $existing['email'] }
-  $acctArr = if ($AllowedAccounts) { Parse-AccountList $AllowedAccounts } elseif ($existing -and $existing['allowedAccounts']) { $existing['allowedAccounts'] } else { @() }
+  $acctArr = if ($AllowedAccounts) { Resolve-AccountList $AllowedAccounts } elseif ($existing -and $existing['allowedAccounts']) { $existing['allowedAccounts'] } else { @() }
   if ($acctArr.Count -gt 0) { $rule['allowedAccounts'] = $acctArr }
   if ($Account) { $rule['assignedAccount'] = $Account.Trim().ToLowerInvariant() } elseif ($existing -and $existing['assignedAccount']) { $rule['assignedAccount'] = $existing['assignedAccount'] }
   $store.clients[$id] = $rule
@@ -371,7 +374,9 @@ if ($List -or -not $didMutate) {
           if ($row.clientId -and -not $recentClients.ContainsKey([string]$row.clientId)) {
             $recentClients[[string]$row.clientId] = "$($row.clientRole) @ $($row.timestamp)"
           }
-        } catch {}
+        } catch {
+          Write-Verbose "Skipping malformed audit log line: $($_.Exception.Message)"
+        }
       }
       if ($recentClients.Count -gt 0) {
         Write-Host "`nRecent OAuth client_ids seen in today's audit log:" -ForegroundColor DarkCyan

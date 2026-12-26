@@ -196,7 +196,7 @@ function Invoke-WslBash {
     }
 }
 
-function Get-AgyAuthEmailFromLogFiles {
+function Get-AgyAuthEmailFromLogFile {
     param(
         [Parameter(Mandatory = $true)][string]$LogDir
     )
@@ -304,7 +304,7 @@ function Show-PoolLoginStatus {
             & $agyCmd.Source models 2>&1 | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 $winAgyStatus = 'SIGNED_IN'
-                $winEmail = Get-AgyAuthEmailFromLogFiles -LogDir (Join-Path $env:USERPROFILE '.gemini\antigravity-cli\log')
+                $winEmail = Get-AgyAuthEmailFromLogFile -LogDir (Join-Path $env:USERPROFILE '.gemini\antigravity-cli\log')
             }
             else {
                 $winAgyStatus = 'NEEDS_LOGIN'
@@ -449,7 +449,8 @@ if ($Status) {
     exit 0
 }
 
-function Update-PoolEnvSettings {
+function Update-PoolEnvSetting {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [string]$RepoDir,
         [string]$DistroName,
@@ -458,6 +459,9 @@ function Update-PoolEnvSettings {
         [bool]$IncludeCustomNames
     )
     $envPath = Join-Path $RepoDir '.env'
+    if (-not $PSCmdlet.ShouldProcess($envPath, 'Update pool environment settings')) {
+        return
+    }
     $totalCount = 1 + $WslUsers.Count
     $profileEntries = @('primary=windows') + @($WslUsers | ForEach-Object { "${_}=wsl:${DistroName}:${_}" })
     $profileValue = if ($WslUsers.Count -eq 0) { '' } else { $profileEntries -join ';' }
@@ -501,7 +505,7 @@ function Update-PoolEnvSettings {
 if ($Users.Count -eq 0) {
     Write-Host '[ok] Single-profile Windows mode (-Count 1): skipping WSL2 provisioning.' -ForegroundColor Green
     if (-not $SkipEnvUpdate) {
-        Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
+        Update-PoolEnvSetting -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
     }
     $loginState = Show-PoolLoginStatus -DistroName $Distro -WslUsers @()
     Open-MissingAgyLoginWindows -DistroName $Distro -PrimaryNeedsLogin $loginState.PrimaryNeedsLogin -WslNeedsLogin @()
@@ -706,7 +710,7 @@ fi
 
 if (-not $SkipEnvUpdate) {
     Write-Host '[5/5] Updating .env with AGY_PROFILE_COUNT, AGY_PROFILES, AGY_WSL_DISTRO, and AGY_ACCOUNT_PROFILES...' -ForegroundColor Cyan
-    Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
+    Update-PoolEnvSetting -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
 }
 
 $loginState = Show-PoolLoginStatus -DistroName $Distro -WslUsers $Users
