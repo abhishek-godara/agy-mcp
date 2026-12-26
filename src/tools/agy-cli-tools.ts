@@ -3,6 +3,12 @@ import { z } from 'zod';
 import { AGY_CLI_BACKENDS, AGY_SANDBOX_MODES } from '../config.js';
 import { AGY_EFFORT_LEVELS } from '../jobs/types.js';
 import { createGuardedRunner } from '../security/guardrails.js';
+import { assertToolActionContract, formatActionRequirementsHint } from './action-contracts.js';
+import {
+  logTailLinesAliasFields,
+  msDurationField,
+  workingDirAliasFields,
+} from './schema-primitives.js';
 import { createCliLaunchOrFailoverExecutor } from './agy-cli/launch-orchestrator.js';
 import { ensureWindowsTrustedWorkspaces, buildTerminalLauncherScript } from './agy-cli/launcher-script.js';
 import {
@@ -159,15 +165,12 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
     {
       title: 'Open or Switch Visible Antigravity CLI Terminal (Per-Account Window)',
       description:
-        'Opens or reuses ONE persistent visible Antigravity CLI (`agy`) terminal window PER connected Google account / `account` slot (`primary` on native Windows by default, plus optional `agy2`..`agyN` or custom `AGY_PROFILES` on WSL2 Linux with isolated `gnome-keyring` OAuth logins) on your laptop/secondary screen (`AGY_TERMINAL_MONITOR=secondary` default) with automatic tiling (`maximize` for 1 window -> `left`/`right` for 2 -> `top_left`/`top_right`/`bottom_left` square grid for 3 -> 4-quadrant split for 4, and 5th+ window `maximize` on top). Pre-seeds `trustedWorkspaces` automatically so the "Yes, I trust this folder" modal never blocks execution, and enforces per-client assigned folder ACLs for non-admin accounts.',
+        `Opens or reuses ONE persistent visible Antigravity CLI (\`agy\`) terminal window PER connected Google account / \`account\` slot (\`primary\` on native Windows by default, plus optional \`agy2\`..\`agyN\` or custom \`AGY_PROFILES\` on WSL2 Linux with isolated \`gnome-keyring\` OAuth logins) on your laptop/secondary screen (\`AGY_TERMINAL_MONITOR=secondary\` default) with automatic tiling (\`maximize\` for 1 window -> \`left\`/\`right\` for 2 -> \`top_left\`/\`top_right\`/\`bottom_left\` square grid for 3 -> 4-quadrant split for 4, and 5th+ window \`maximize\` on top). Pre-seeds \`trustedWorkspaces\` automatically so the "Yes, I trust this folder" modal never blocks execution, and enforces per-client assigned folder ACLs for non-admin accounts. ${formatActionRequirementsHint('agy_cli_launch_terminal')}`,
       inputSchema: {
-        working_dir: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            'Starting or target workspace folder on the PC (defaults to ALLOWED_WORKSPACE_ROOT; blocked for system/credential dirs)'
-          ),
+        ...workingDirAliasFields({
+          description:
+            'Starting or target workspace folder on the PC (defaults to ALLOWED_WORKSPACE_ROOT; blocked for system/credential dirs)',
+        }),
         prompt: z
           .string()
           .min(1)
@@ -268,14 +271,16 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .optional()
           .default(true)
           .describe('Default true: restore keyboard focus back to your main screen app right after placing/sending to the terminal'),
-        wait_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(10000)
-          .optional()
-          .default(DEFAULT_TERMINAL_WAIT_MS)
-          .describe('Wait duration in ms while the terminal opens or switches visually (default 1600)'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: `Wait duration in ms while the terminal opens or switches visually (default ${DEFAULT_TERMINAL_WAIT_MS})`,
+        }),
+        delay_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: `Backward-compatible alias for wait_ms (default ${DEFAULT_TERMINAL_WAIT_MS})`,
+        }),
         include_screenshot: z
           .boolean()
           .optional()
@@ -358,20 +363,22 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .describe('Cooldown minutes when failover=true marks an account exhausted (defaults to AGY_ACCOUNT_COOLDOWN_MINUTES)'),
       },
     },
-    async (args, extra) =>
-      guarded(
+    async (args, extra) => {
+      const workingDir = args.working_dir ?? args.project_path;
+      const waitMs = args.wait_ms ?? args.delay_ms ?? DEFAULT_TERMINAL_WAIT_MS;
+      return guarded(
         'agy_cli_launch_terminal',
         {
           action: args.failover ? 'failover' : 'launch',
-          target: args.working_dir ?? args.account ?? config.allowedWorkspaceRoot,
+          target: workingDir ?? args.account ?? config.allowedWorkspaceRoot,
           extra,
           ...(args.account ? { account: args.account } : {}),
-          ...(args.working_dir ? { workingDir: args.working_dir } : {}),
+          ...(workingDir ? { workingDir } : {}),
           requestDetails: {
             ...(args.session_id ? { session_id: args.session_id } : {}),
             ...(args.new_window !== undefined ? { new_window: args.new_window } : {}),
             ...(args.lane ? { lane: args.lane } : {}),
-            ...(args.working_dir ? { working_dir: args.working_dir } : {}),
+            ...(workingDir ? { working_dir: workingDir } : {}),
             ...(args.account ? { account: args.account } : {}),
             ...(args.model ? { model: args.model } : {}),
             ...(args.effort ? { effort: args.effort } : {}),
@@ -379,8 +386,15 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
             ...(args.failover !== undefined ? { failover: args.failover } : {}),
           },
         },
-        () => executeLaunchOrFailover(args, extra as ToolExtraContext | undefined)
-      )
+        () => {
+          assertToolActionContract('agy_cli_launch_terminal', args as Record<string, unknown>);
+          return executeLaunchOrFailover(
+            { ...args, working_dir: workingDir, wait_ms: waitMs },
+            extra as ToolExtraContext | undefined
+          );
+        }
+      );
+    }
   );
 
   server.registerTool(
@@ -401,11 +415,10 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .max(48)
           .optional()
           .describe('Optional account slot name (e.g. "primary", "agy2", "agy3") to target that account window safely'),
-        working_dir: z
-          .string()
-          .min(1)
-          .optional()
-          .describe('Optional workspace directory to disambiguate when multiple CLI windows are open on the same account'),
+        ...workingDirAliasFields({
+          description:
+            'Optional workspace directory to disambiguate when multiple CLI windows are open on the same account',
+        }),
         hwnd: z
           .number()
           .int()
@@ -454,14 +467,16 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .optional()
           .default(140)
           .describe('Delay in ms between entering text and pressing Enter (default 140)'),
-        delay_after_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(10000)
-          .optional()
-          .default(250)
-          .describe('Settle delay in ms after the final keystroke (default 250)'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Settle delay in ms after the final keystroke (default 250)',
+        }),
+        delay_after_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Backward-compatible alias for wait_ms (default 250)',
+        }),
         restore_focus: z
           .boolean()
           .optional()
@@ -498,7 +513,17 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
             ...(args.force_takeover !== undefined ? { force_takeover: args.force_takeover } : {}),
           },
         },
-        (callerAccess) => handlePromptTerminalTool(handlerDeps, args, callerAccess, extra)
+        (callerAccess) =>
+          handlePromptTerminalTool(
+            handlerDeps,
+            {
+              ...args,
+              working_dir: args.working_dir ?? args.project_path,
+              delay_after_ms: args.wait_ms ?? args.delay_after_ms ?? 250,
+            },
+            callerAccess,
+            extra
+          )
       )
   );
 
@@ -527,14 +552,12 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .min(1)
           .optional()
           .describe('Optional visible terminal session ID to return detailed log tail for'),
-        log_tail_lines: z
-          .number()
-          .int()
-          .min(0)
-          .max(300)
-          .optional()
-          .default(40)
-          .describe('How many trailing log lines to read from session `--log-file` (default 40)'),
+        ...logTailLinesAliasFields({
+          min: 0,
+          max: 300,
+          defaultValue: 40,
+          description: 'How many trailing log lines to read from session `--log-file` (default 40)',
+        }),
       },
       annotations: {
         readOnlyHint: true,
@@ -549,7 +572,13 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           mutating: false,
           extra,
         },
-        (callerAccess) => handleCliInfoTool(handlerDeps, args, callerAccess, extra)
+        (callerAccess) =>
+          handleCliInfoTool(
+            handlerDeps,
+            { ...args, log_tail_lines: args.log_tail_lines ?? args.tail_lines ?? 40 },
+            callerAccess,
+            extra
+          )
       )
   );
 
@@ -609,11 +638,10 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .max(10080)
           .optional()
           .describe('Cooldown minutes when marking an account exhausted (defaults to AGY_ACCOUNT_COOLDOWN_MINUTES, 300)'),
-        working_dir: z
-          .string()
-          .min(1)
-          .optional()
-          .describe('Optional workspace directory for action="failover" replacement launch (defaults to retired session workspace)'),
+        ...workingDirAliasFields({
+          description:
+            'Optional workspace directory for action="failover" replacement launch (defaults to retired session workspace)',
+        }),
         prompt: z
           .string()
           .min(1)
@@ -632,14 +660,12 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .boolean()
           .optional()
           .describe('Default false: override cross-client active lease lock when closing or failing over an account owned by another Gemini Web session'),
-        log_tail_lines: z
-          .number()
-          .int()
-          .min(0)
-          .max(200)
-          .optional()
-          .default(30)
-          .describe('Lines to inspect from active session `--log-file` tails for quota detection (default 30)'),
+        ...logTailLinesAliasFields({
+          min: 0,
+          max: 200,
+          defaultValue: 30,
+          description: 'Lines to inspect from active session `--log-file` tails for quota detection (default 30)',
+        }),
         refresh_emails: z
           .boolean()
           .optional()
@@ -660,31 +686,36 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .optional()
           .default(true)
           .describe('Default true: restore keyboard focus back after failover launch'),
-        wait_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(10000)
-          .optional()
-          .default(DEFAULT_TERMINAL_WAIT_MS)
-          .describe('Wait duration in ms when failover launches the replacement CLI terminal'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: `Wait duration in ms when failover launches the replacement CLI terminal (default ${DEFAULT_TERMINAL_WAIT_MS})`,
+        }),
+        delay_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: `Backward-compatible alias for wait_ms (default ${DEFAULT_TERMINAL_WAIT_MS})`,
+        }),
       },
     },
     async (args, extra) => {
       const action = args.action ?? 'status';
+      const workingDir = args.working_dir ?? args.project_path;
+      const waitMs = args.wait_ms ?? args.delay_ms ?? DEFAULT_TERMINAL_WAIT_MS;
+      const logTailLines = args.log_tail_lines ?? args.tail_lines ?? 30;
       if (action === 'failover') {
         return guarded(
           'agy_cli_pool',
           {
             action: 'failover',
-            target: args.account ?? args.working_dir ?? 'auto',
+            target: args.account ?? workingDir ?? 'auto',
             extra,
             ...(args.account ? { account: args.account } : {}),
-            ...(args.working_dir ? { workingDir: args.working_dir } : {}),
+            ...(workingDir ? { workingDir } : {}),
             requestDetails: {
               action: 'failover',
               ...(args.account ? { account: args.account } : {}),
-              ...(args.working_dir ? { working_dir: args.working_dir } : {}),
+              ...(workingDir ? { working_dir: workingDir } : {}),
               ...(args.reason ? { reason: args.reason } : {}),
               ...(args.force_takeover !== undefined ? { force_takeover: args.force_takeover } : {}),
             },
@@ -697,7 +728,7 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
                 account: args.account,
                 reason: args.reason,
                 cooldown_minutes: args.cooldown_minutes,
-                working_dir: args.working_dir,
+                working_dir: workingDir,
                 prompt: args.prompt,
                 model: args.model,
                 effort: args.effort,
@@ -705,7 +736,7 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
                 monitor_index: args.monitor_index,
                 snap: args.snap,
                 restore_focus: args.restore_focus,
-                wait_ms: args.wait_ms,
+                wait_ms: waitMs,
                 failover: true,
               },
               extra as ToolExtraContext | undefined
@@ -728,7 +759,13 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
             ...(args.force_takeover !== undefined ? { force_takeover: args.force_takeover } : {}),
           },
         },
-        (callerAccess) => handlePoolNonFailoverTool(handlerDeps, args, callerAccess, extra)
+        (callerAccess) =>
+          handlePoolNonFailoverTool(
+            handlerDeps,
+            { ...args, log_tail_lines: logTailLines },
+            callerAccess,
+            extra
+          )
       );
     }
   );

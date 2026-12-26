@@ -23,6 +23,13 @@ import { atomicWriteFile, backupFile, executableOrAliasExists } from '../utils/f
 import { maskSensitiveString } from '../utils/logger.js';
 import { execWindowsTaskkill, killProcessTree } from '../utils/process-kill.js';
 import { execNativeGuiHelper, WindowTargetFields, type GuiHelperExecFn } from './gui-tools.js';
+import {
+  entryLimitAliasFields,
+  fsPathAliasFields,
+  maxOutputCharsAliasFields,
+  msDurationField,
+  workingDirAliasFields,
+} from './schema-primitives.js';
 import { cleanHelperRecord, jsonResult } from './tool-result.js';
 
 const execFileAsync = promisify(execFile);
@@ -424,10 +431,9 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
           .min(1)
           .describe('App alias ("chrome","msedge","brave","code","antigravity","sldworks","explorer","notepad"), full .exe path, or https:// URL'),
         args: z.array(z.string()).max(20).optional().describe('Optional CLI arguments passed safely (no shell)'),
-        working_dir: z
-          .string()
-          .optional()
-          .describe('Optional working directory (validated against blocked system/credential paths)'),
+        ...workingDirAliasFields({
+          description: 'Optional working directory (validated against blocked system/credential paths)',
+        }),
         enable_cdp: z
           .boolean()
           .optional()
@@ -438,14 +444,16 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
           .string()
           .optional()
           .describe('Optional isolated browser profile directory so CDP launches cleanly alongside an existing browser'),
-        wait_for_window_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(10000)
-          .optional()
-          .default(800)
-          .describe('Optional settle delay before returning launched process info'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Optional settle delay in ms before returning launched process info (default 800)',
+        }),
+        wait_for_window_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Backward-compatible alias for wait_ms (default 800)',
+        }),
         confirm: z
           .boolean()
           .optional()
@@ -471,8 +479,9 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             config
           );
           let workingDir = config.allowedWorkspaceRoot;
-          if (args.working_dir) {
-            workingDir = assertCallerPathAllowed(caller, args.working_dir, config);
+          const requestedDir = args.working_dir ?? args.project_path;
+          if (requestedDir) {
+            workingDir = assertCallerPathAllowed(caller, requestedDir, config);
           }
 
           let executable = resolved.target;
@@ -530,7 +539,7 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
           });
           child.unref();
 
-          const waitMs = args.wait_for_window_ms ?? 800;
+          const waitMs = args.wait_ms ?? args.wait_for_window_ms ?? 800;
           if (waitMs > 0) {
             await new Promise((r) => setTimeout(r, waitMs));
           }
@@ -641,20 +650,27 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
       inputSchema: {
         command: z.string().min(1).max(8000).describe('PowerShell or CMD command to run'),
         shell: z.enum(['powershell', 'cmd']).optional().default('powershell'),
-        working_dir: z
-          .string()
-          .optional()
-          .describe('Working directory (defaults to allowedWorkspaceRoot; must pass system/credential path safety check)'),
+        ...workingDirAliasFields({
+          description:
+            'Working directory (defaults to allowedWorkspaceRoot; must pass system/credential path safety check)',
+        }),
         timeout_ms: z.number().int().min(1000).max(120000).optional().default(30000),
-        max_output_chars: z.number().int().min(500).max(100000).optional().default(24000),
+        ...maxOutputCharsAliasFields({
+          min: 500,
+          max: 100000,
+          defaultValue: 24000,
+          description: 'Maximum combined stdout/stderr characters to return (default 24000)',
+        }),
         confirm: z
           .boolean()
           .optional()
           .describe('Required true for file/registry/service/process mutating or destructive commands'),
       },
     },
-    async ({ command, shell, working_dir, timeout_ms, max_output_chars, confirm }) =>
-      guarded(
+    async ({ command, shell, working_dir, project_path, timeout_ms, max_output_chars, max_chars, confirm }) => {
+      const targetDir = working_dir ?? project_path;
+      const outputLimit = max_output_chars ?? max_chars ?? 24000;
+      return guarded(
         'win_shell_exec',
         {
           category: 'os',
@@ -662,7 +678,7 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
           target: command.slice(0, 120),
           confirm,
           requireAdmin: true,
-          requestDetails: { shell: shell ?? 'powershell', command: command.slice(0, 500), working_dir },
+          requestDetails: { shell: shell ?? 'powershell', command: command.slice(0, 500), working_dir: targetDir },
         },
         async (caller) => {
           const verdict = inspectShellCommand(command);
@@ -677,8 +693,8 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             );
           }
 
-          const cwd = working_dir
-            ? assertCallerPathAllowed(caller, working_dir, config)
+          const cwd = targetDir
+            ? assertCallerPathAllowed(caller, targetDir, config)
             : config.allowedWorkspaceRoot;
 
           const res = await runShell({
@@ -686,7 +702,7 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             command,
             cwd,
             timeoutMs: timeout_ms ?? 30000,
-            maxOutputChars: max_output_chars ?? 24000,
+            maxOutputChars: outputLimit,
           });
           return jsonResult({
             shell: shell ?? 'powershell',
@@ -695,7 +711,8 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             ...res,
           });
         }
-      )
+      );
+    }
   );
 
   server.registerTool(
@@ -784,29 +801,42 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
       description:
         'List directories or search files recursively across allowed Windows drives (blocks C:\\Windows, Program Files, and browser/key credential folders).',
       inputSchema: {
-        path: z.string().min(1).describe('Directory path (e.g. "C:\\\\Projects", "C:\\\\Users\\\\<username>\\\\Desktop")'),
+        ...fsPathAliasFields({
+          description: 'Directory path (e.g. "C:\\\\Projects", "C:\\\\Users\\\\<username>\\\\Desktop")',
+        }),
         pattern: z.string().optional().describe('Optional filename filter (glob like "*.sldprt" or substring)'),
         recursive: z.boolean().optional().default(false),
         max_depth: z.number().int().min(1).max(10).optional().default(3),
-        max_entries: z.number().int().min(1).max(500).optional().default(150),
+        ...entryLimitAliasFields({
+          min: 1,
+          max: 500,
+          defaultValue: 150,
+          description: 'Maximum number of directory entries to return (default 150)',
+        }),
         include_hidden: z.boolean().optional().default(false),
       },
       annotations: {
         readOnlyHint: true,
       },
     },
-    async ({ path: dirPath, pattern, recursive, max_depth, max_entries, include_hidden }) =>
-      guarded(
+    async ({ path: rawPath, working_dir, project_path, pattern, recursive, max_depth, limit: rawLimit, max_entries, include_hidden }) => {
+      const dirPath = rawPath ?? working_dir ?? project_path;
+      return guarded(
         'win_fs_list',
         { category: 'fs', action: 'list', target: dirPath, mutating: false, workingDir: dirPath },
         async (caller) => {
+          if (!dirPath) {
+            throw new Error(
+              'Invalid arguments for "win_fs_list": missing required parameter "path" (accepted aliases: working_dir, project_path).'
+            );
+          }
           const safeRoot = assertCallerPathAllowed(caller, dirPath, config);
           const rootStat = await fsPromises.stat(safeRoot);
           if (!rootStat.isDirectory()) {
             throw new Error(`Path is not a directory: ${safeRoot}`);
           }
 
-          const limit = max_entries ?? 150;
+          const limit = rawLimit ?? max_entries ?? 150;
           const depthCap = recursive ? (max_depth ?? 3) : 1;
           const matcher = pattern
             ? pattern.includes('*') || pattern.includes('?')
@@ -890,7 +920,8 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             entries,
           });
         }
-      )
+      );
+    }
   );
 
   server.registerTool(
@@ -1208,10 +1239,15 @@ try {
       inputSchema: {
         action: z.enum(['get', 'set', 'clear']),
         text: z.string().optional().describe('Text to place in clipboard when action="set"'),
-        max_chars: z.number().int().min(64).max(100000).optional().default(16000),
+        ...maxOutputCharsAliasFields({
+          min: 64,
+          max: 100000,
+          defaultValue: 16000,
+          description: 'Maximum clipboard characters to return when action="get" (default 16000)',
+        }),
       },
     },
-    async ({ action, text, max_chars }) =>
+    async ({ action, text, max_output_chars, max_chars }) =>
       guarded(
         'win_clipboard',
         { category: 'clipboard', action, target: 'windows-clipboard', mutating: action !== 'get', requireAdmin: true },
@@ -1226,7 +1262,7 @@ try {
           });
           const cleaned = cleanHelperRecord(res);
           if (action === 'get' && typeof cleaned.text === 'string') {
-            const cap = max_chars ?? 16000;
+            const cap = max_output_chars ?? max_chars ?? 16000;
             let clipText = cleaned.text;
             if (clipText.length > cap) {
               cleaned.truncated = true;

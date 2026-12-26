@@ -5,6 +5,7 @@ import type { JobManager } from '../jobs/manager.js';
 import { AGY_EFFORT_LEVELS } from '../jobs/types.js';
 import { assertCallerPathAllowed } from '../security/access-policy.js';
 import { runGuardedTool } from '../security/guardrails.js';
+import { logTailLinesAliasFields, workingDirAliasFields } from './schema-primitives.js';
 import { jsonResult } from './tool-result.js';
 
 export interface AgentToolsDeps {
@@ -20,10 +21,9 @@ export function registerAgentTools(server: McpServer, deps: AgentToolsDeps): voi
       description:
         'Launches an asynchronous non-interactive `agy -p` task inside ALLOWED_WORKSPACE_ROOT and returns a job_id immediately. Use agy_cli_launch_terminal instead when you want a visible interactive CLI terminal on the user PC.',
       inputSchema: {
-        project_path: z
-          .string()
-          .min(1)
-          .describe('Workspace directory path inside ALLOWED_WORKSPACE_ROOT'),
+        ...workingDirAliasFields({
+          description: 'Workspace directory path inside ALLOWED_WORKSPACE_ROOT',
+        }),
         prompt: z.string().min(1).describe('Task prompt passed to `agy -p`'),
         model: z
           .string()
@@ -64,40 +64,47 @@ export function registerAgentTools(server: McpServer, deps: AgentToolsDeps): voi
         project: z.string().min(1).optional().describe('Project ID or name passed via `--project`'),
       },
     },
-    async (args, extra) =>
-      runGuardedTool(
+    async (args, extra) => {
+      const targetDir = args.working_dir ?? args.project_path;
+      return runGuardedTool(
         deps.config,
         {
           tool: 'start_agent_task',
           category: 'agent',
           action: 'start_headless',
-          target: args.project_path,
+          target: targetDir,
           requireAdmin: true,
           extra,
-          workingDir: args.project_path,
+          workingDir: targetDir,
           requestDetails: {
-            project_path: args.project_path,
+            project_path: targetDir,
             prompt_preview: args.prompt.slice(0, 140),
             model: args.model,
             effort: args.effort,
           },
         },
         async (caller) => {
+          if (!targetDir) {
+            throw new Error(
+              'Invalid arguments for "start_agent_task": missing required parameter "working_dir" (accepted aliases: project_path).'
+            );
+          }
           if (deps.config.agyStrictVisibleMode) {
             throw new Error(
               'Blocked headless start_agent_task: visible-only mode is active (AGY_STRICT_VISIBLE_MODE=true). Launch and prompt a visible Antigravity CLI terminal via agy_cli_launch_terminal and agy_cli_prompt_terminal instead.'
             );
           }
-          assertCallerPathAllowed(caller, args.project_path, deps.config);
+          assertCallerPathAllowed(caller, targetDir, deps.config);
           if (args.add_dirs) {
             for (const dir of args.add_dirs) {
               assertCallerPathAllowed(caller, dir, deps.config);
             }
           }
-          const result = await deps.jobManager.startJob(args);
+          const result = await deps.jobManager.startJob({ ...args, project_path: targetDir });
           return jsonResult({ ...result });
         }
-      )
+      );
+    }
   );
 
   server.registerTool(
@@ -108,13 +115,12 @@ export function registerAgentTools(server: McpServer, deps: AgentToolsDeps): voi
         'Polls the status, duration, recent log tail, summary, exit code, and quota guidance for an async agent job.',
       inputSchema: {
         job_id: z.string().min(1).describe('Job ID returned by start_agent_task'),
-        tail_lines: z
-          .number()
-          .int()
-          .min(0)
-          .max(5000)
-          .optional()
-          .describe('Maximum number of recent log lines to include (default: 50)'),
+        ...logTailLinesAliasFields({
+          min: 0,
+          max: 5000,
+          defaultValue: 50,
+          description: 'Maximum number of recent log lines to include (default: 50)',
+        }),
       },
       annotations: {
         readOnlyHint: true,
@@ -133,7 +139,10 @@ export function registerAgentTools(server: McpServer, deps: AgentToolsDeps): voi
           extra,
         },
         async () => {
-          const result = deps.jobManager.getJobStatus(args.job_id, args.tail_lines);
+          const result = deps.jobManager.getJobStatus(
+            args.job_id,
+            args.log_tail_lines ?? args.tail_lines
+          );
           return jsonResult({ ...result });
         }
       )

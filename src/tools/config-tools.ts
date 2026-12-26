@@ -30,6 +30,7 @@ import {
   resolveExistingProjectDir,
   type WorkspaceToolDeps,
 } from './project-tools.js';
+import { workingDirAliasFields } from './schema-primitives.js';
 import { jsonResult } from './tool-result.js';
 
 const ScopeSchema = z.enum(['global', 'project']);
@@ -781,10 +782,9 @@ export function registerConfigTools(
         'List configured MCP servers from global (<geminiHomeDir>/config/mcp_config.json) or project (<project_path>/.agents/mcp_config.json) config.',
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, project_path }, extra) =>
@@ -829,10 +829,9 @@ export function registerConfigTools(
         config: McpServerToolConfigInputSchema.describe(
           'MCP server configuration (stdio: { command, args?, env_json?, cwd? } or remote: { url|serverUrl, headers_json?, oauth?, ... })'
         ),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, config: serverConfig, project_path }, extra) =>
@@ -911,10 +910,9 @@ export function registerConfigTools(
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('MCP server identifier to remove'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, project_path }, extra) =>
@@ -964,10 +962,9 @@ export function registerConfigTools(
         'List configured Antigravity hooks from global (<geminiHomeDir>/config/hooks.json) or project (<project_path>/.agents/hooks.json).',
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, project_path }, extra) =>
@@ -1011,10 +1008,9 @@ export function registerConfigTools(
           'Hook specification matching Antigravity hooks.json schema (optionally carrying id or name)'
         ),
         hook_id: z.string().optional().describe('Explicit hook identifier (top-level key in hooks.json)'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
         confirm: z
           .boolean()
           .optional()
@@ -1091,10 +1087,9 @@ export function registerConfigTools(
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         hook_id: z.string().min(1).describe('Hook identifier key to remove from hooks.json'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, hook_id, project_path }, extra) =>
@@ -1143,10 +1138,9 @@ export function registerConfigTools(
         'List Antigravity skills for global scope (config/skills, antigravity-cli/skills, skills) or project scope (<project_path>/.agents/skills).',
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, project_path }, extra) =>
@@ -1216,10 +1210,9 @@ export function registerConfigTools(
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Skill folder name'),
         content: z.string().min(1).describe('Full SKILL.md markdown content'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, content, project_path }, extra) =>
@@ -1270,10 +1263,9 @@ export function registerConfigTools(
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Skill folder name to remove'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, project_path }, extra) =>
@@ -1318,10 +1310,9 @@ export function registerConfigTools(
         'List custom agents (<name>.md or <name>/agent.md) in global (<geminiHomeDir>/config/agents) or project (<project_path>/.agents/agents).',
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, project_path }, extra) =>
@@ -1363,10 +1354,9 @@ export function registerConfigTools(
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Custom agent identifier'),
         content: z.string().min(1).describe('Custom agent markdown content (frontmatter + system prompt)'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, content, project_path }, extra) =>
@@ -1415,10 +1405,9 @@ export function registerConfigTools(
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Custom agent identifier to remove'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, project_path }, extra) =>
@@ -1475,10 +1464,9 @@ export function registerConfigTools(
         'List markdown rules in global (<geminiHomeDir>/config/rules/*.md) or project (<project_path>/.agents/rules/*.md).',
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, project_path }, extra) =>
@@ -1546,10 +1534,9 @@ export function registerConfigTools(
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Rule identifier (filename without .md)'),
         content: z.string().min(1).describe('Rule markdown content'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, content, project_path }, extra) =>
@@ -1604,10 +1591,9 @@ export function registerConfigTools(
       inputSchema: {
         scope: ScopeSchema.describe('Configuration scope: "global" or "project"'),
         name: z.string().min(1).describe('Rule identifier (filename without .md)'),
-        project_path: z
-          .string()
-          .optional()
-          .describe('Project directory inside allowedWorkspaceRoot (required when scope="project")'),
+        ...workingDirAliasFields({
+          description: 'Project directory inside allowedWorkspaceRoot (required when scope="project")',
+        }),
       },
     },
     async ({ scope, name, project_path }, extra) =>

@@ -537,6 +537,11 @@ describe('Streamable HTTP MCP Bridge E2E', () => {
     };
     for (const tool of listToolsRes.tools) {
       assertCleanSchema(tool.inputSchema, `${tool.name}.inputSchema`);
+      expect(tool.annotations, `${tool.name} missing annotations`).toBeDefined();
+      expect(typeof tool.annotations?.readOnlyHint).toBe('boolean');
+      expect(typeof tool.annotations?.destructiveHint).toBe('boolean');
+      expect(typeof tool.annotations?.idempotentHint).toBe('boolean');
+      expect(typeof tool.annotations?.openWorldHint).toBe('boolean');
     }
 
     // Call health_check over real HTTP
