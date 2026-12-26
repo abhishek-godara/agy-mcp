@@ -14,15 +14,15 @@
 [![Release](https://img.shields.io/badge/release-v3.0.0-brightgreen.svg)](https://github.com/abhishek-godara/agy-mcp/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP Tools](https://img.shields.io/badge/MCP%20tools-60-6366f1.svg)](#60-mcp-tools)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933.svg)](https://nodejs.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D6.svg)](#requirements)
 
 </div>
 
 > [!CAUTION]
-> **Responsible & Local-Only Use:** `agy-mcp` bridges remote MCP clients directly to your Windows desktop, shell, filesystem, and Antigravity CLI sessions. Run it only on machines you own, protect your tunnel and `.env` credentials, and use the built-in physical kill switch (`kill-switch.ps1`) whenever you want to halt remote execution immediately.
+> **Responsible & Local-Only Use:** `agy-mcp` bridges MCP clients directly to your Windows desktop, shell, filesystem, and Antigravity CLI sessions. Run it only on machines you own, protect your tunnel and `.env` credentials, and use the built-in physical kill switch (`kill-switch.ps1`) whenever you want to halt remote execution immediately.
 
-**`agy-mcp`** is a TypeScript Model Context Protocol (MCP) server that connects remote AI clients — such as **Gemini Web** or any Streamable HTTP MCP client — directly to your Windows 11 workstation and **Antigravity CLI (`agy`)**.
+**`agy-mcp`** is a TypeScript Model Context Protocol (MCP) server that connects both **local stdio MCP clients** (Claude Desktop, Cursor, VS Code, Gemini CLI, Codex) and **remote Streamable HTTP + OAuth 2.1 clients** (such as Gemini Web) directly to your Windows 11 workstation and **Antigravity CLI (`agy`)**.
 
 It works out of the box with a **single Windows account (`AGY_PROFILE_COUNT=1`)** on either a single monitor or multi-monitor setup, and scales cleanly to **multiple parallel Antigravity CLI accounts** via WSL when you want multi-agent orchestration.
 
@@ -64,7 +64,7 @@ flowchart LR
 ## Requirements
 
 - **OS:** Windows 11 (single-monitor and multi-monitor supported)
-- **Runtime:** [Node.js 22+](https://nodejs.org/)
+- **Runtime:** [Node.js 20+](https://nodejs.org/) (`>=20.0.0`)
 - **CLI:** [Antigravity CLI (`agy`)](https://antigravity.google/) installed and authenticated on Windows
 - **Optional (for remote Gemini Web access):** [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) or another HTTPS reverse proxy pointing to the local MCP port
 
@@ -72,18 +72,54 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Clone and install
+### Option A: Local MCP Clients via `npx` (Zero-Clone, Recommended)
+
+Run the built-in setup command to detect and configure **Claude Desktop, Cursor, VS Code, Gemini CLI, and Codex** automatically (creates timestamped backups before modifying existing files):
+
+```powershell
+npx -y agy-mcp setup
+```
+
+Want to preview the generated configurations without touching any files?
+
+```powershell
+npx -y agy-mcp setup --dry-run
+```
+
+Or paste the minimal stdio snippet into your MCP client config manually:
+
+```json
+{
+  "mcpServers": {
+    "agy-mcp": {
+      "command": "npx",
+      "args": ["-y", "agy-mcp"]
+    }
+  }
+}
+```
+
+When launched via `npx -y agy-mcp` (or `agy-mcp serve --transport stdio`), the server:
+- Runs over **stdio** with `stdout` reserved exclusively for MCP JSON-RPC frames and structured logs on `stderr`.
+- Automatically enables local single-user admin access without OAuth tokens.
+- Stores runtime data and audit logs in `%LOCALAPPDATA%\agy-mcp` when `DATA_DIR` / `AUDIT_LOG_DIR` are unset.
+- Compiles the native Windows GUI helper (`agy-gui-helper.exe`) into the user data directory on demand if not already present.
+
+### Option B: Remote HTTP + OAuth 2.1 Bridge (Gemini Web / Multi-Client)
+
+To run the remote Streamable HTTP server with OAuth 2.1 + PKCE and per-client ACLs:
+
+```powershell
+npx -y agy-mcp serve --transport http
+```
+
+Or clone the repository to use the PowerShell launcher and tunnel scripts:
 
 ```powershell
 git clone https://github.com/abhishek-godara/agy-mcp.git
 cd agy-mcp
 npm install
 npm test
-```
-
-### 2. Configure your environment
-
-```powershell
 Copy-Item .env.example .env
 ```
 
@@ -94,7 +130,7 @@ ALLOWED_WORKSPACE_ROOT=D:\projects
 AGY_PROFILE_COUNT=1
 ```
 
-### 3. Start the bridge
+Start the HTTP bridge:
 
 ```powershell
 .\start-bridge.ps1
@@ -102,8 +138,6 @@ AGY_PROFILE_COUNT=1
 
 > [!TIP]
 > **Using CDP acceleration?** Launch Antigravity with remote debugging enabled via `.\launch-antigravity-cdp.ps1` for sub-10ms DOM inspection and prompt submission.
-
-### 4. Connect your MCP client
 
 Point your Streamable HTTP MCP client (such as Gemini Web custom MCP connectors) to your HTTPS bridge endpoint (e.g. `https://<your-tunnel-host>/mcp`) and complete the OAuth 2.1 + PKCE consent prompt.
 
@@ -120,7 +154,7 @@ Want your coding agent (**Antigravity CLI**, **Claude Code**, **Cursor**, or **C
 You are helping me set up `agy-mcp` (https://github.com/abhishek-godara/agy-mcp) on my Windows machine.
 
 Before making any changes, inspect my environment and report back concisely:
-1. Check Windows version, Node.js version (need >= 22), PowerShell version, Git, and whether `agy --version` works.
+1. Check Windows version, Node.js version (need >= 20), PowerShell version, Git, and whether `agy --version` works.
 2. Check how many monitors I have and whether I want single-account Windows (`AGY_PROFILE_COUNT=1`) or multi-account scaling via WSL (`scripts/setup-wsl-agy-users.ps1`).
 3. Inspect `.env.example`, `start-bridge.ps1`, and `package.json` in this repository.
 4. Check if Tailscale (or another HTTPS tunnel) is available if I want to connect Gemini Web remotely.

@@ -835,7 +835,44 @@ export function parseAgyAccountLanes(
   return lanes;
 }
 
-export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
+export interface LoadConfigOptions {
+  /**
+   * When true (CLI mode), default unset DATA_DIR and AUDIT_LOG_DIR to a user-writable
+   * application data directory (e.g. %LOCALAPPDATA%\agy-mcp on Windows) instead of process.cwd().
+   */
+  useUserAppDir?: boolean;
+  /** Optional platform override for testing. */
+  platform?: NodeJS.Platform;
+  /** Optional home directory override for testing. */
+  homeDir?: string;
+}
+
+export function resolveDefaultAppDataDir(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = os.homedir()
+): string {
+  if (platform === 'win32') {
+    const localAppData = optionalTrimmedString(env.LOCALAPPDATA);
+    if (localAppData) {
+      return path.win32.join(localAppData, 'agy-mcp');
+    }
+    return path.win32.join(homeDir, 'AppData', 'Local', 'agy-mcp');
+  }
+  if (platform === 'darwin') {
+    return path.posix.join(homeDir, 'Library', 'Application Support', 'agy-mcp');
+  }
+  const xdgDataHome = optionalTrimmedString(env.XDG_DATA_HOME);
+  if (xdgDataHome) {
+    return path.posix.join(xdgDataHome, 'agy-mcp');
+  }
+  return path.posix.join(homeDir, '.local', 'share', 'agy-mcp');
+}
+
+export function loadConfig(
+  env: Record<string, string | undefined> = process.env,
+  options: LoadConfigOptions = {}
+): AppConfig {
   const prepared = preprocessEnv(env);
   const parsed = RawEnvSchema.safeParse(prepared);
 
@@ -852,8 +889,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   );
 
   const allowedWorkspaceRoot = path.resolve(raw.ALLOWED_WORKSPACE_ROOT ?? process.cwd());
-  const dataDir = path.resolve(raw.DATA_DIR ?? path.join(process.cwd(), 'data'));
-  const auditLogDir = path.resolve(raw.AUDIT_LOG_DIR ?? path.join(process.cwd(), 'logs'));
+  const defaultBaseDir = options.useUserAppDir
+    ? resolveDefaultAppDataDir(env, options.platform, options.homeDir)
+    : process.cwd();
+  const dataDir = path.resolve(raw.DATA_DIR ?? path.join(defaultBaseDir, 'data'));
+  const auditLogDir = path.resolve(raw.AUDIT_LOG_DIR ?? path.join(defaultBaseDir, 'logs'));
   const geminiHomeDir = path.resolve(
     raw.GEMINI_HOME_DIR ?? path.join(os.homedir(), '.gemini')
   );

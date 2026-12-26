@@ -1,11 +1,11 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { AppConfig } from '../config.js';
+import { resolveDefaultAppDataDir, type AppConfig } from '../config.js';
 import type { AuditCategory } from '../security/audit-log.js';
 import { getCurrentToolExtra } from '../security/caller-context.js';
 import { runGuardedTool } from '../security/guardrails.js';
@@ -81,14 +81,37 @@ export interface GuiToolsDeps {
     >;
 }
 
-export function resolveGuiHelperBin(explicitPath?: string): string {
+const pendingHelperCompiles = new Map<string, Promise<string>>();
+
+function getGuiHelperCachePath(dataDir?: string): string {
+  const baseDir =
+    dataDir && dataDir.trim().length > 0 ? path.resolve(dataDir) : resolveDefaultAppDataDir();
+  return path.join(baseDir, 'native', 'agy-gui-helper.exe');
+}
+
+export function resolveGuiHelperSourcePath(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, '..', '..', 'native', 'AgyGuiHelper.cs'),
+    path.resolve(process.cwd(), 'native', 'AgyGuiHelper.cs'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export function resolveGuiHelperBin(explicitPath?: string, dataDir?: string): string {
   if (explicitPath && explicitPath.trim().length > 0) {
     return path.resolve(explicitPath);
   }
 
+  const cachePath = getGuiHelperCachePath(dataDir);
   const candidates = [
     path.resolve(__dirname, '..', 'native', 'agy-gui-helper.exe'),
     path.resolve(process.cwd(), 'dist', 'native', 'agy-gui-helper.exe'),
+    cachePath,
   ];
 
   for (const candidate of candidates) {
@@ -100,20 +123,126 @@ export function resolveGuiHelperBin(explicitPath?: string): string {
   return candidates[0]!;
 }
 
+async function compileGuiHelperToCache(dataDir?: string): Promise<string> {
+  const outExe = getGuiHelperCachePath(dataDir);
+  if (fs.existsSync(outExe)) {
+    return outExe;
+  }
+
+  const inflight = pendingHelperCompiles.get(outExe);
+  if (inflight) {
+    return inflight;
+  }
+
+  const compilePromise = (async (): Promise<string> => {
+    const srcPath = resolveGuiHelperSourcePath();
+    if (!srcPath) {
+      throw new Error(
+        'Native GUI helper source "native/AgyGuiHelper.cs" not found. Reinstall agy-mcp or run "npm run build".'
+      );
+    }
+
+    const fxDir = path.join(
+      process.env.WINDIR ?? 'C:\\Windows',
+      'Microsoft.NET',
+      'Framework64',
+      'v4.0.30319'
+    );
+    const cscPath = path.join(fxDir, 'csc.exe');
+    if (!fs.existsSync(cscPath)) {
+      throw new Error(`Windows C# compiler not found at "${cscPath}"`);
+    }
+
+    fs.mkdirSync(path.dirname(outExe), { recursive: true });
+    const refs = [
+      path.join(fxDir, 'System.Drawing.dll'),
+      path.join(fxDir, 'System.Windows.Forms.dll'),
+      path.join(fxDir, 'System.Web.Extensions.dll'),
+      path.join(fxDir, 'WPF', 'UIAutomationClient.dll'),
+      path.join(fxDir, 'WPF', 'UIAutomationTypes.dll'),
+      path.join(fxDir, 'WPF', 'WindowsBase.dll'),
+    ];
+    const args = [
+      '/nologo',
+      '/target:exe',
+      '/optimize+',
+      `/out:${outExe}`,
+      ...refs.map((r) => `/reference:${r}`),
+      srcPath,
+    ];
+
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        cscPath,
+        args,
+        {
+          shell: false,
+          windowsHide: true,
+          timeout: GUI_HELPER_TIMEOUT_MS,
+        },
+        (err, _stdout, stderr) => {
+          if (err) {
+            const details = stderr?.trim() || err.message;
+            reject(
+              new Error(
+                `Failed to compile native GUI helper into "${outExe}": ${maskSensitiveString(details)}`
+              )
+            );
+            return;
+          }
+          resolve();
+        }
+      );
+    });
+
+    if (!fs.existsSync(outExe)) {
+      throw new Error(`Native GUI helper compilation finished without producing "${outExe}".`);
+    }
+    return outExe;
+  })();
+
+  pendingHelperCompiles.set(outExe, compilePromise);
+  try {
+    return await compilePromise;
+  } finally {
+    pendingHelperCompiles.delete(outExe);
+  }
+}
+
+export async function ensureGuiHelperBin(
+  explicitPath?: string,
+  dataDir?: string
+): Promise<string> {
+  const exePath = resolveGuiHelperBin(explicitPath, dataDir);
+  if (fs.existsSync(exePath)) {
+    return exePath;
+  }
+
+  if (explicitPath && explicitPath.trim().length > 0) {
+    throw new Error(
+      `Native GUI helper binary not found at "${exePath}". Run "npm run build" first.`
+    );
+  }
+
+  if (process.platform === 'win32') {
+    return compileGuiHelperToCache(dataDir);
+  }
+
+  throw new Error(
+    `Native GUI helper binary not found at "${exePath}". Run "npm run build" first.`
+  );
+}
+
 export async function execNativeGuiHelper(
   payload: Record<string, unknown>,
-  helperBin?: string
+  helperBin?: string,
+  dataDir?: string
 ): Promise<Record<string, unknown>> {
   if (process.platform !== 'win32') {
     throw new Error('Windows desktop GUI control tools require Windows');
   }
 
-  const exePath = resolveGuiHelperBin(helperBin);
-  if (!fs.existsSync(exePath)) {
-    throw new Error(
-      `Native GUI helper binary not found at "${exePath}". Run "npm run build" first.`
-    );
-  }
+  const exePath = await ensureGuiHelperBin(helperBin, dataDir);
 
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = spawn(exePath, [], {
@@ -444,7 +573,8 @@ function validateAndSerializeBatchSteps(
 
 export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): void {
   const runHelper: GuiHelperExecFn =
-    deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
+    deps.execGuiHelper ??
+    ((payload) => execNativeGuiHelper(payload, deps.helperBin, deps.config?.dataDir));
   const cdpClient: CdpClientApi | undefined =
     deps.cdpClient ??
     (deps.config && (deps.config.cdpPort > 0 || deps.config.cdpPorts.length > 0)

@@ -98,7 +98,7 @@ export function registerHealthTools(server: McpServer, deps: HealthToolsDeps): v
           const skillsPath = path.join(deps.config.geminiHomeDir, 'config', 'skills');
           const agentsPath = path.join(deps.config.geminiHomeDir, 'config', 'agents');
           const dataDirPath = deps.config.dataDir;
-          const guiHelperPath = resolveGuiHelperBin();
+          const guiHelperPath = resolveGuiHelperBin(undefined, deps.config.dataDir);
           const cdpClient = createCdpClient(deps.config);
 
           const [

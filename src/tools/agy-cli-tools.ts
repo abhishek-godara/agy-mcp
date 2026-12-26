@@ -129,7 +129,7 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
   const findChildAgyPids = deps.findChildAgyPids ?? defaultFindChildAgyPids;
   const killProcessTree = deps.killProcessTree ?? defaultKillProcessTree;
   const runHelper: GuiHelperExecFn =
-    deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
+    deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin, config.dataDir));
   const { sessionsDir, launchersDir } = getCliDirs(config);
 
   const guarded = createGuardedRunner(config, 'lifecycle');
