@@ -195,11 +195,23 @@ export async function execNativeGuiHelper(
   });
 }
 
+interface CaptureRegionArgs {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 interface WindowTargetArgs {
   hwnd?: number;
   process_name?: string;
   title_contains?: string;
   desktop?: boolean;
+}
+
+interface TargetLabelArgs extends WindowTargetArgs {
+  display?: number;
+  region?: CaptureRegionArgs | string;
 }
 
 function buildWindowTargetPayload(args: WindowTargetArgs): Record<string, unknown> {
@@ -211,12 +223,25 @@ function buildWindowTargetPayload(args: WindowTargetArgs): Record<string, unknow
   };
 }
 
-function describeTargetLabel(args: WindowTargetArgs): string | undefined {
-  if (args.desktop) return 'virtual-desktop';
-  if (args.process_name) return args.process_name;
-  if (args.title_contains) return args.title_contains;
-  if (args.hwnd !== undefined) return `hwnd:${args.hwnd}`;
-  return undefined;
+function describeTargetLabel(args: TargetLabelArgs): string | undefined {
+  let base: string | undefined;
+  if (args.display !== undefined) {
+    base = `display:${args.display}`;
+  } else if (args.desktop) {
+    base = 'virtual-desktop';
+  } else if (args.process_name) {
+    base = args.process_name;
+  } else if (args.title_contains) {
+    base = args.title_contains;
+  } else if (args.hwnd !== undefined) {
+    base = `hwnd:${args.hwnd}`;
+  }
+
+  if (args.region && typeof args.region === 'object') {
+    const regionLabel = `region:${args.region.left},${args.region.top},${args.region.right},${args.region.bottom}`;
+    return base ? `${base}(${regionLabel})` : regionLabel;
+  }
+  return base;
 }
 
 export const WindowTargetFields = {
@@ -579,9 +604,9 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
   server.registerTool(
     'agy_gui_screenshot',
     {
-      title: 'Capture Window or Full Desktop Screenshot',
+      title: 'Capture Window, Monitor, Region, or Full Desktop Screenshot',
       description:
-        'Capture a live screenshot of any Windows application window or the full multi-monitor desktop (desktop=true). Use compact DOM/UIA inspection first to avoid JPEG overhead when text is enough.',
+        'Capture a live screenshot of any Windows application window, a single monitor (display), a virtual-screen pixel region (region), or the full multi-monitor desktop (desktop=true). Use compact DOM/UIA inspection first to avoid JPEG overhead when text is enough.',
       inputSchema: {
         ...WindowTargetFields,
         desktop: z
@@ -589,6 +614,28 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           .optional()
           .default(false)
           .describe('Capture the entire multi-monitor virtual desktop instead of a single window'),
+        display: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe(
+            'Optional 0-based monitor index (from agy_gui_list_windows or win_system_info) to capture a single monitor'
+          ),
+        region: z
+          .object({
+            left: z.number().int().describe('Left X coordinate in virtual-screen pixels'),
+            top: z.number().int().describe('Top Y coordinate in virtual-screen pixels'),
+            right: z.number().int().describe('Right X coordinate in virtual-screen pixels (must be > left)'),
+            bottom: z.number().int().describe('Bottom Y coordinate in virtual-screen pixels (must be > top)'),
+          })
+          .refine((r) => r.right > r.left && r.bottom > r.top, {
+            message: 'region requires right > left and bottom > top',
+          })
+          .optional()
+          .describe(
+            'Optional virtual-screen pixel crop bounds { left, top, right, bottom } with right > left and bottom > top'
+          ),
         focus_first: z
           .boolean()
           .optional()
@@ -643,6 +690,8 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
       process_name,
       title_contains,
       desktop,
+      display,
+      region,
       focus_first,
       delay_ms,
       max_width,
@@ -655,13 +704,17 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
         'agy_gui_screenshot',
         {
           action: 'screenshot',
-          target: describeTargetLabel({ hwnd, process_name, title_contains, desktop }) ?? 'active-window',
+          target:
+            describeTargetLabel({ hwnd, process_name, title_contains, desktop, display, region }) ??
+            'active-window',
           mutating: false,
         },
         async () => {
           const res = await runHelper({
             action: 'screenshot',
             ...buildWindowTargetPayload({ hwnd, process_name, title_contains, desktop }),
+            ...(display !== undefined ? { display } : {}),
+            ...(region !== undefined ? { region } : {}),
             focusFirst: focus_first ?? false,
             delayMs: delay_ms ?? 0,
             maxWidth: max_width ?? 1440,

@@ -49,6 +49,14 @@ namespace AgyGuiHelper
 
         public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
+        public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+        public const int MDT_EFFECTIVE_DPI = 0;
+        public const int ENUM_CURRENT_SETTINGS = -1;
+        public const int DMDO_DEFAULT = 0;
+        public const int DMDO_90 = 1;
+        public const int DMDO_180 = 2;
+        public const int DMDO_270 = 3;
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -223,6 +231,52 @@ namespace AgyGuiHelper
 
         [DllImport("kernel32.dll")]
         public static extern ulong GetTickCount64();
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public ushort dmSpecVersion;
+            public ushort dmDriverVersion;
+            public ushort dmSize;
+            public ushort dmDriverExtra;
+            public uint dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public ushort dmLogPixels;
+            public uint dmBitsPerPel;
+            public uint dmPelsWidth;
+            public uint dmPelsHeight;
+            public uint dmDisplayFlags;
+            public uint dmDisplayFrequency;
+            public uint dmICMMethod;
+            public uint dmICMIntent;
+            public uint dmMediaType;
+            public uint dmDitherType;
+            public uint dmReserved1;
+            public uint dmReserved2;
+            public uint dmPanningWidth;
+            public uint dmPanningHeight;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("shcore.dll")]
+        public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
     }
 
     internal sealed class WindowInfo
@@ -430,6 +484,16 @@ namespace AgyGuiHelper
         {
             object val;
             return obj.TryGetValue(key, out val) && val != null;
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> obj, string key)
+        {
+            object val;
+            if (obj.TryGetValue(key, out val) && val != null)
+            {
+                return val as Dictionary<string, object>;
+            }
+            return null;
         }
 
         private static List<string> GetStringList(Dictionary<string, object> obj, string key)
@@ -667,6 +731,97 @@ namespace AgyGuiHelper
             return info;
         }
 
+        private static WindowInfo CreateMonitorWindowInfo(int displayIndex)
+        {
+            Screen[] all = Screen.AllScreens;
+            if (all == null || all.Length == 0)
+            {
+                throw new InvalidOperationException("No display monitors detected.");
+            }
+            if (displayIndex < 0 || displayIndex >= all.Length)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        "Display index {0} is out of range (available displays: 0..{1}). Call agy_gui_list_windows or win_system_info to inspect available monitors.",
+                        displayIndex,
+                        all.Length - 1
+                    )
+                );
+            }
+
+            Screen s = all[displayIndex];
+            Rectangle b = s.Bounds;
+            var info = new WindowInfo();
+            info.hwnd = 0;
+            info.title = string.Format("Display {0} ({1})", displayIndex, s.DeviceName);
+            info.processName = "Desktop";
+            info.className = "MonitorScreen";
+            info.pid = 0;
+            info.left = b.Left;
+            info.top = b.Top;
+            info.width = b.Width;
+            info.height = b.Height;
+            info.isMinimized = false;
+            info.isMaximized = false;
+            info.isForeground = false;
+            info.isDesktop = true;
+            info.monitorDevice = s.DeviceName;
+            return info;
+        }
+
+        private static WindowInfo ApplyRegionBounds(WindowInfo target, Dictionary<string, object> regionDict)
+        {
+            if (!HasKey(regionDict, "left") || !HasKey(regionDict, "top") || !HasKey(regionDict, "right") || !HasKey(regionDict, "bottom"))
+            {
+                throw new InvalidOperationException("Invalid region: left, top, right, and bottom integer bounds are required.");
+            }
+
+            int left = GetInt(regionDict, "left", 0);
+            int top = GetInt(regionDict, "top", 0);
+            int right = GetInt(regionDict, "right", 0);
+            int bottom = GetInt(regionDict, "bottom", 0);
+
+            if (right <= left || bottom <= top)
+            {
+                throw new InvalidOperationException(
+                    string.Format("Invalid region bounds ({0}, {1}, {2}, {3}): right must be greater than left and bottom must be greater than top.", left, top, right, bottom)
+                );
+            }
+
+            Rectangle vs = SystemInformation.VirtualScreen;
+            int clampedLeft = Math.Max(left, vs.Left);
+            int clampedTop = Math.Max(top, vs.Top);
+            int clampedRight = Math.Min(right, vs.Right);
+            int clampedBottom = Math.Min(bottom, vs.Bottom);
+
+            if (clampedRight <= clampedLeft || clampedBottom <= clampedTop)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        "Requested region ({0}, {1}, {2}, {3}) lies completely outside the virtual screen ({4}, {5}, {6}, {7}).",
+                        left, top, right, bottom, vs.Left, vs.Top, vs.Right, vs.Bottom
+                    )
+                );
+            }
+
+            var cropped = new WindowInfo();
+            cropped.hwnd = target.hwnd;
+            cropped.title = target.title;
+            cropped.processName = target.processName;
+            cropped.className = target.className;
+            cropped.pid = target.pid;
+            cropped.left = clampedLeft;
+            cropped.top = clampedTop;
+            cropped.width = clampedRight - clampedLeft;
+            cropped.height = clampedBottom - clampedTop;
+            cropped.isMinimized = false;
+            cropped.isMaximized = target.isMaximized;
+            cropped.isForeground = target.isForeground;
+            cropped.isDesktop = true;
+            cropped.monitorDevice = target.monitorDevice;
+            return cropped;
+        }
+
         private static Dictionary<string, object> WindowToDict(WindowInfo w)
         {
             var d = new Dictionary<string, object>();
@@ -712,6 +867,76 @@ namespace AgyGuiHelper
                 wa["width"] = s.WorkingArea.Width;
                 wa["height"] = s.WorkingArea.Height;
                 sd["workingArea"] = wa;
+
+                uint dpiX = 96;
+                uint dpiY = 96;
+                try
+                {
+                    NativeMethods.POINT centerPt = new NativeMethods.POINT();
+                    centerPt.X = s.Bounds.Left + (s.Bounds.Width / 2);
+                    centerPt.Y = s.Bounds.Top + (s.Bounds.Height / 2);
+                    IntPtr hmon = NativeMethods.MonitorFromPoint(centerPt, NativeMethods.MONITOR_DEFAULTTONEAREST);
+                    if (hmon != IntPtr.Zero)
+                    {
+                        uint queriedX;
+                        uint queriedY;
+                        int hr = NativeMethods.GetDpiForMonitor(hmon, NativeMethods.MDT_EFFECTIVE_DPI, out queriedX, out queriedY);
+                        if (hr == 0 && queriedX > 0 && queriedY > 0)
+                        {
+                            dpiX = queriedX;
+                            dpiY = queriedY;
+                        }
+                    }
+                }
+                catch
+                {
+                    dpiX = 96;
+                    dpiY = 96;
+                }
+
+                int rotationDegrees = 0;
+                bool hasRotation = false;
+                try
+                {
+                    NativeMethods.DEVMODE dm = new NativeMethods.DEVMODE();
+                    dm.dmSize = (ushort)Marshal.SizeOf(typeof(NativeMethods.DEVMODE));
+                    if (NativeMethods.EnumDisplaySettings(s.DeviceName, NativeMethods.ENUM_CURRENT_SETTINGS, ref dm))
+                    {
+                        hasRotation = true;
+                        switch (dm.dmDisplayOrientation)
+                        {
+                            case NativeMethods.DMDO_90:
+                                rotationDegrees = 90;
+                                break;
+                            case NativeMethods.DMDO_180:
+                                rotationDegrees = 180;
+                                break;
+                            case NativeMethods.DMDO_270:
+                                rotationDegrees = 270;
+                                break;
+                            default:
+                                rotationDegrees = 0;
+                                break;
+                        }
+                    }
+                }
+                catch
+                {
+                    hasRotation = false;
+                }
+
+                string orientation = (s.Bounds.Height > s.Bounds.Width) ? "portrait" : "landscape";
+                if (!hasRotation)
+                {
+                    rotationDegrees = (orientation == "portrait") ? 90 : 0;
+                }
+
+                sd["effectiveDpi"] = (int)dpiX;
+                sd["dpiX"] = (int)dpiX;
+                sd["dpiY"] = (int)dpiY;
+                sd["scale"] = Math.Round((double)dpiX / 96.0, 4);
+                sd["orientation"] = orientation;
+                sd["rotation"] = rotationDegrees;
                 screens.Add(sd);
             }
             return screens;
@@ -1522,6 +1747,10 @@ namespace AgyGuiHelper
                     payload["imageBase64"] = Convert.ToBase64String(bytes);
                     payload["mimeType"] = mimeType;
                     payload["byteLength"] = bytes.Length;
+                    payload["originX"] = target.left;
+                    payload["originY"] = target.top;
+                    payload["sourceWidth"] = srcWidth;
+                    payload["sourceHeight"] = srcHeight;
                     payload["capturedWidth"] = outWidth;
                     payload["capturedHeight"] = outHeight;
                     payload["scaleX"] = (double)srcWidth / (double)outWidth;
@@ -1554,8 +1783,29 @@ namespace AgyGuiHelper
             int quality = GetInt(cmd, "quality", 80);
             bool drawCursor = GetBool(cmd, "drawCursor", true);
             bool usePrintWindow = GetBool(cmd, "usePrintWindow", false);
+            bool hasDisplay = HasKey(cmd, "display");
+            int displayIndex = hasDisplay ? GetInt(cmd, "display", -1) : -1;
+            Dictionary<string, object> regionDict = GetDict(cmd, "region");
 
-            WindowInfo target = ResolveTargetWindow(cmd, "");
+            WindowInfo target;
+            if (hasDisplay)
+            {
+                target = CreateMonitorWindowInfo(displayIndex);
+            }
+            else if (
+                regionDict != null &&
+                !HasKey(cmd, "hwnd") &&
+                string.IsNullOrWhiteSpace(GetString(cmd, "processName", "")) &&
+                string.IsNullOrWhiteSpace(GetString(cmd, "titleContains", ""))
+            )
+            {
+                target = CreateDesktopWindowInfo();
+            }
+            else
+            {
+                target = ResolveTargetWindow(cmd, "");
+            }
+
             if (focusFirst && !target.isDesktop && target.hwnd != 0)
             {
                 target = FocusWindowInternal((IntPtr)target.hwnd, "focus", null);
@@ -1563,9 +1813,24 @@ namespace AgyGuiHelper
             if (delayMs > 0)
             {
                 Thread.Sleep(delayMs);
-                target = target.isDesktop
-                    ? CreateDesktopWindowInfo()
-                    : ReadWindowInfo((IntPtr)target.hwnd, NativeMethods.GetForegroundWindow());
+                if (hasDisplay)
+                {
+                    target = CreateMonitorWindowInfo(displayIndex);
+                }
+                else if (target.isDesktop)
+                {
+                    target = CreateDesktopWindowInfo();
+                }
+                else
+                {
+                    target = ReadWindowInfo((IntPtr)target.hwnd, NativeMethods.GetForegroundWindow());
+                }
+            }
+
+            if (regionDict != null)
+            {
+                target = ApplyRegionBounds(target, regionDict);
+                usePrintWindow = false;
             }
 
             return CaptureWindowImageDict(target, maxWidth, format, quality, drawCursor, usePrintWindow);

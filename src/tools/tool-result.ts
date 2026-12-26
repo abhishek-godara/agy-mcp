@@ -39,6 +39,54 @@ export function cleanHelperRecord(
   return out;
 }
 
+function readFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function buildCoordinateMapping(
+  metadata: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  const windowObj =
+    metadata.window && typeof metadata.window === 'object' && !Array.isArray(metadata.window)
+      ? (metadata.window as Record<string, unknown>)
+      : undefined;
+  const boundsObj =
+    windowObj?.bounds && typeof windowObj.bounds === 'object' && !Array.isArray(windowObj.bounds)
+      ? (windowObj.bounds as Record<string, unknown>)
+      : undefined;
+
+  const originX = readFiniteNumber(metadata.originX) ?? readFiniteNumber(boundsObj?.left);
+  const originY = readFiniteNumber(metadata.originY) ?? readFiniteNumber(boundsObj?.top);
+  if (originX === undefined || originY === undefined) {
+    return undefined;
+  }
+
+  const sourceWidth = readFiniteNumber(metadata.sourceWidth) ?? readFiniteNumber(boundsObj?.width);
+  const sourceHeight = readFiniteNumber(metadata.sourceHeight) ?? readFiniteNumber(boundsObj?.height);
+  const capturedWidth = readFiniteNumber(metadata.capturedWidth);
+  const capturedHeight = readFiniteNumber(metadata.capturedHeight);
+
+  const scaleX =
+    readFiniteNumber(metadata.scaleX) ??
+    (sourceWidth !== undefined && capturedWidth !== undefined && capturedWidth > 0
+      ? sourceWidth / capturedWidth
+      : 1);
+  const scaleY =
+    readFiniteNumber(metadata.scaleY) ??
+    (sourceHeight !== undefined && capturedHeight !== undefined && capturedHeight > 0
+      ? sourceHeight / capturedHeight
+      : 1);
+
+  return {
+    originX,
+    originY,
+    scaleX,
+    scaleY,
+    hasNegativeOrigin: originX < 0 || originY < 0,
+    formula: 'screenX = originX + imageX * scaleX, screenY = originY + imageY * scaleY',
+  };
+}
+
 export function buildScreenshotToolResult(
   screenshotData: Record<string, unknown>,
   extraMetadata?: Record<string, unknown>
@@ -55,6 +103,11 @@ export function buildScreenshotToolResult(
     if (key !== 'imageBase64' && key !== 'ok') {
       metadata[key] = value;
     }
+  }
+
+  const coordinateMapping = buildCoordinateMapping(metadata);
+  if (coordinateMapping !== undefined) {
+    metadata.coordinateMapping = coordinateMapping;
   }
 
   const content: CallToolResult['content'] = [];
