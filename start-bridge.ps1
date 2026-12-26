@@ -70,7 +70,11 @@ function Read-DotEnvFile {
 }
 
 function New-RandomHexSecret {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([int]$ByteCount = 32)
+    if (-not $PSCmdlet.ShouldProcess("$ByteCount-byte hex secret", 'Generate')) {
+        return $null
+    }
     $bytes = New-Object byte[] $ByteCount
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try {
@@ -95,6 +99,7 @@ function Protect-PrivatePathAcl {
     }
     catch {
         # Best-effort on non-NTFS filesystems
+        Write-Verbose "Skipping ACL tightening for '$TargetPath': $($_.Exception.Message)"
     }
 }
 
@@ -121,11 +126,15 @@ function Resolve-ExecutablePath {
 }
 
 function Set-DotEnvLine {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [string[]]$Lines,
         [string]$Key,
         [string]$Value
     )
+    if (-not $PSCmdlet.ShouldProcess($Key, 'Update .env entry')) {
+        return $Lines
+    }
     $updated = $false
     $result = New-Object System.Collections.Generic.List[string]
     foreach ($line in $Lines) {
