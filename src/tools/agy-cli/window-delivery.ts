@@ -555,15 +555,59 @@ export async function sendTerminalInputAtomic(opts: {
   );
 }
 
+export interface TerminalBatchVerification {
+  ok: boolean;
+  window?: HelperWindowEntry;
+  failedStep?: Record<string, unknown>;
+  error?: string;
+}
+
+export function verifyTerminalInputBatch(
+  batchRes: Record<string, unknown>
+): TerminalBatchVerification {
+  const rawWindow = batchRes.window;
+  const batchWindow =
+    rawWindow && typeof rawWindow === 'object' && !Array.isArray(rawWindow)
+      ? (rawWindow as HelperWindowEntry)
+      : undefined;
+  const batchSteps = Array.isArray(batchRes.steps)
+    ? (batchRes.steps as Array<Record<string, unknown>>)
+    : [];
+  const failedStep = batchSteps.find((s) => s && s.ok === false);
+  const ok =
+    batchRes.ok !== false &&
+    batchRes.allOk !== false &&
+    batchRes.allSucceeded !== false &&
+    batchWindow?.isForeground !== false &&
+    failedStep === undefined;
+  const error = !ok
+    ? String(
+        batchRes.error ??
+          failedStep?.error ??
+          (batchWindow?.isForeground === false
+            ? 'Target terminal window is not in foreground; input was aborted.'
+            : 'Terminal input batch failed.')
+      )
+    : undefined;
+
+  return {
+    ok,
+    ...(batchWindow ? { window: batchWindow } : {}),
+    ...(failedStep ? { failedStep } : {}),
+    ...(error ? { error } : {}),
+  };
+}
+
 export function buildTerminalToolResult(
   batchRes: Record<string, unknown>,
-  metadata: Record<string, unknown>
+  metadata: Record<string, unknown>,
+  opts?: { isError?: boolean }
 ): CallToolResult {
   const rawShot = batchRes.screenshot;
   if (rawShot && typeof rawShot === 'object' && !Array.isArray(rawShot)) {
-    return buildScreenshotToolResult(rawShot as Record<string, unknown>, metadata);
+    return buildScreenshotToolResult(rawShot as Record<string, unknown>, metadata, opts);
   }
-  return jsonResult(metadata);
+  return jsonResult(metadata, opts);
 }
 
 export async function maybeCaptureScreenshotResult(

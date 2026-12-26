@@ -2,10 +2,14 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { ZodError } from 'zod';
 import { maskSensitiveString } from '../utils/logger.js';
 
-export function jsonResult(data: Record<string, unknown>): CallToolResult {
+export function jsonResult(
+  data: Record<string, unknown>,
+  opts?: { isError?: boolean }
+): CallToolResult {
   return {
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
     structuredContent: data,
+    ...(opts?.isError ? { isError: true } : {}),
   };
 }
 
@@ -41,7 +45,8 @@ export function cleanHelperRecord(
 
 export function buildScreenshotToolResult(
   screenshotData: Record<string, unknown>,
-  extraMetadata?: Record<string, unknown>
+  extraMetadata?: Record<string, unknown>,
+  opts?: { isError?: boolean }
 ): CallToolResult {
   const imageBase64 =
     typeof screenshotData.imageBase64 === 'string' ? screenshotData.imageBase64 : '';
@@ -73,23 +78,32 @@ export function buildScreenshotToolResult(
   return {
     content,
     structuredContent: metadata,
+    ...(opts?.isError ? { isError: true } : {}),
   };
 }
 
 export function formatActionOrScreenshotResult(
   record: Record<string, unknown>,
-  extraMetadata?: Record<string, unknown>
+  extraMetadata?: Record<string, unknown>,
+  opts?: { isError?: boolean }
 ): CallToolResult {
   const cleaned = cleanHelperRecord(record, ['ok', 'screenshot']);
   const rawScreenshot = record.screenshot;
   if (rawScreenshot && typeof rawScreenshot === 'object' && !Array.isArray(rawScreenshot)) {
-    return buildScreenshotToolResult(rawScreenshot as Record<string, unknown>, {
+    return buildScreenshotToolResult(
+      rawScreenshot as Record<string, unknown>,
+      {
+        ...cleaned,
+        ...(extraMetadata ?? {}),
+      },
+      opts
+    );
+  }
+  return jsonResult(
+    {
       ...cleaned,
       ...(extraMetadata ?? {}),
-    });
-  }
-  return jsonResult({
-    ...cleaned,
-    ...(extraMetadata ?? {}),
-  });
+    },
+    opts
+  );
 }

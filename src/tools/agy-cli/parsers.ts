@@ -17,6 +17,29 @@ const SUFFIXED_MODEL_PATTERN = /^(.+)-(low|medium|high|xhigh|max)$/i;
 const HYDROGEN_LABEL_PATTERN = /^\s*gemini[\s-]+4[\s-]+hydrogen\s*\((low|medium|high|xhigh)\)\s*$/i;
 const AUTH_EMAIL_PATTERN = /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([^\s,;]+)/i;
 
+export const AGY_MODE_CYCLE_ORDER: readonly AgySandboxMode[] = [
+  'default',
+  'accept-edits',
+  'auto',
+  'plan',
+] as const;
+
+export function computeModeCycleSteps(
+  currentMode: AgySandboxMode,
+  targetMode: AgySandboxMode
+): number {
+  if (currentMode === targetMode) {
+    return 0;
+  }
+  const currentIndex = AGY_MODE_CYCLE_ORDER.indexOf(currentMode);
+  const targetIndex = AGY_MODE_CYCLE_ORDER.indexOf(targetMode);
+  if (currentIndex < 0 || targetIndex < 0) {
+    return 1;
+  }
+  const cycleLen = AGY_MODE_CYCLE_ORDER.length;
+  return (targetIndex - currentIndex + cycleLen) % cycleLen;
+}
+
 /**
  * Normalizes `--model` and `--effort` combinations before invoking `agy`.
  * Effort-suffixed slugs (e.g. `gemini-4-hydrogen-high`) reject `--effort` at CLI startup,
@@ -126,7 +149,6 @@ export function buildInSessionSwitchInputs(opts: {
     }
   }
 
-  const nextMode = opts.requestedMode ?? opts.session.mode;
   const modeChanged = opts.requestedMode !== undefined && opts.requestedMode !== opts.session.mode;
   const canUsePlanPrefix =
     modeChanged &&
@@ -134,11 +156,17 @@ export function buildInSessionSwitchInputs(opts: {
     Boolean(opts.prompt && opts.prompt.trim().length > 0) &&
     !promptHandled &&
     !opts.prompt!.trimStart().startsWith('/');
+  const nextMode = canUsePlanPrefix
+    ? opts.session.mode
+    : (opts.requestedMode ?? opts.session.mode);
 
-  if (modeChanged && !canUsePlanPrefix) {
-    pendingInputs.push({ keys: ['shift', 'tab'] });
-    commandsSent.push('hotkey:shift+tab');
-    cycledModeWithHotkey = true;
+  if (modeChanged && !canUsePlanPrefix && opts.requestedMode !== undefined) {
+    const cycleSteps = computeModeCycleSteps(opts.session.mode, opts.requestedMode);
+    for (let i = 0; i < cycleSteps; i++) {
+      pendingInputs.push({ keys: ['shift', 'tab'] });
+      commandsSent.push('hotkey:shift+tab');
+    }
+    cycledModeWithHotkey = cycleSteps > 0;
   }
 
   if (opts.remoteControl === true && !opts.session.agyArgs.includes('--remote-control')) {
