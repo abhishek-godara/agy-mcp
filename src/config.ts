@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
-import { setLogLevel, type LogLevel } from './utils/logger.js';
+import { createLogger, setLogLevel, type LogLevel } from './utils/logger.js';
 import {
   ACCOUNT_NAME_PATTERN,
   splitDelimitedList,
@@ -13,6 +13,8 @@ import {
 } from './utils/patterns.js';
 
 dotenv.config({ quiet: true });
+
+const log = createLogger('config');
 
 export const AGY_SANDBOX_MODES = ['auto', 'accept-edits', 'plan', 'default'] as const;
 export type AgySandboxMode = (typeof AGY_SANDBOX_MODES)[number];
@@ -80,6 +82,12 @@ export interface AppConfig {
   agyTaskTimeoutMs: number;
   jobRingBufferLines: number;
   logLevel: LogLevel;
+  configWarnings: string[];
+}
+
+export interface LoadConfigOptions {
+  cwd?: string;
+  logWarnings?: boolean;
 }
 
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error', 'silent'] as const;
@@ -359,7 +367,7 @@ function preprocessEnv(env: Record<string, string | undefined>): Record<string, 
 }
 
 function parseCdpPorts(rawPorts: string | undefined, primaryPort: number): number[] {
-  if (primaryPort <= 0 && !optionalTrimmedString(rawPorts)) {
+  if (primaryPort <= 0) {
     return [];
   }
   const seen = new Set<number>();
@@ -461,11 +469,38 @@ export function resolveAgyProfilePool(opts: {
   agyProfileCount: number;
   agyProfiles: string[];
   agyAccountProfiles: Record<string, AgyAccountProfile>;
+  warnings: string[];
 } {
   const defaultWslDistro = opts.defaultWslDistro.trim() || 'Ubuntu';
   const explicitProfilesText = optionalTrimmedString(opts.rawAccountProfiles);
   const customNamesText = optionalTrimmedString(opts.rawProfiles);
   const wslAccountsText = optionalTrimmedString(opts.rawWslAccounts);
+  const warnings: string[] = [];
+
+  const shadowedByOverride: string[] = [];
+  if (opts.profileCount !== undefined) {
+    shadowedByOverride.push('AGY_PROFILE_COUNT');
+  }
+  if (customNamesText) {
+    shadowedByOverride.push('AGY_PROFILES');
+  }
+
+  if (explicitProfilesText && shadowedByOverride.length > 0) {
+    warnings.push(
+      `AGY_ACCOUNT_PROFILES is set and overrides ${shadowedByOverride.join(' and ')}; changes to ${shadowedByOverride.join(' or ')} will have no effect until AGY_ACCOUNT_PROFILES is unset.`
+    );
+  }
+  if (wslAccountsText) {
+    if (shadowedByOverride.length > 0) {
+      warnings.push(
+        `AGY_WSL_ACCOUNTS is deprecated and overrides/merges with ${shadowedByOverride.join(' and ')}; migrate to AGY_PROFILE_COUNT or AGY_PROFILES and unset AGY_WSL_ACCOUNTS.`
+      );
+    } else {
+      warnings.push(
+        'AGY_WSL_ACCOUNTS is deprecated; migrate to AGY_PROFILE_COUNT or AGY_PROFILES.'
+      );
+    }
+  }
 
   const mergeWslAccounts = (target: Record<string, AgyAccountProfile>) => {
     if (!wslAccountsText) return;
@@ -521,6 +556,7 @@ export function resolveAgyProfilePool(opts: {
         agyProfileCount: keys.length,
         agyProfiles: keys,
         agyAccountProfiles: parsedExplicit,
+        warnings,
       };
     }
   }
@@ -563,6 +599,7 @@ export function resolveAgyProfilePool(opts: {
         agyProfileCount: keys.length,
         agyProfiles: keys,
         agyAccountProfiles: generated,
+        warnings,
       };
     }
   }
@@ -584,6 +621,7 @@ export function resolveAgyProfilePool(opts: {
       agyProfileCount: keys.length,
       agyProfiles: keys,
       agyAccountProfiles: fromWsl,
+      warnings,
     };
   }
 
@@ -596,6 +634,7 @@ export function resolveAgyProfilePool(opts: {
     agyProfileCount: orderedNames.length,
     agyProfiles: orderedNames,
     agyAccountProfiles,
+    warnings,
   };
 }
 
@@ -835,7 +874,10 @@ export function parseAgyAccountLanes(
   return lanes;
 }
 
-export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
+export function loadConfig(
+  env: Record<string, string | undefined> = process.env,
+  options: LoadConfigOptions = {}
+): AppConfig {
   const prepared = preprocessEnv(env);
   const parsed = RawEnvSchema.safeParse(prepared);
 
@@ -847,13 +889,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
 
   const raw = parsed.data;
+  const baseDir = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const publicBaseUrl = normalizePublicBaseUrl(
     raw.PUBLIC_BASE_URL ?? `http://${defaultPublicHost(raw.HOST)}:${raw.PORT}`
   );
 
-  const allowedWorkspaceRoot = path.resolve(raw.ALLOWED_WORKSPACE_ROOT ?? process.cwd());
-  const dataDir = path.resolve(raw.DATA_DIR ?? path.join(process.cwd(), 'data'));
-  const auditLogDir = path.resolve(raw.AUDIT_LOG_DIR ?? path.join(process.cwd(), 'logs'));
+  const allowedWorkspaceRoot = path.resolve(baseDir, raw.ALLOWED_WORKSPACE_ROOT ?? '.');
+  const dataDir = path.resolve(baseDir, raw.DATA_DIR ?? 'data');
+  const auditLogDir = path.resolve(baseDir, raw.AUDIT_LOG_DIR ?? 'logs');
   const geminiHomeDir = path.resolve(
     raw.GEMINI_HOME_DIR ?? path.join(os.homedir(), '.gemini')
   );
@@ -911,6 +954,17 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const agyProfileCount = profilePool.agyProfileCount;
   const agyProfiles = profilePool.agyProfiles;
   const agyAccountProfiles = profilePool.agyAccountProfiles;
+  const configWarnings = profilePool.warnings;
+
+  if (
+    options.logWarnings !== false &&
+    raw.LOG_LEVEL !== 'silent' &&
+    raw.LOG_LEVEL !== 'error'
+  ) {
+    for (const warning of configWarnings) {
+      log.warn(warning);
+    }
+  }
   const agyAccountLanes = parseAgyAccountLanes(raw.AGY_ACCOUNT_LANES);
   const agyAccountCooldownMinutes = raw.AGY_ACCOUNT_COOLDOWN_MINUTES;
   const agyStrictVisibleMode = parseBooleanEnv(
@@ -973,6 +1027,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     agyTaskTimeoutMs: raw.AGY_TASK_TIMEOUT_MS,
     jobRingBufferLines: raw.JOB_RING_BUFFER_LINES,
     logLevel: raw.LOG_LEVEL,
+    configWarnings,
   };
 }
 

@@ -6,6 +6,7 @@ param(
     [string[]]$Users = @(),
     [switch]$Status,
     [switch]$SkipEnvUpdate,
+    [switch]$WriteAccountProfiles,
     [switch]$OpenLoginWindows,
     [switch]$Help
 )
@@ -26,13 +27,14 @@ Options:
   -Distro <name>      WSL2 distro name (default: Ubuntu).
   -Status             Report signed-in vs needs-login state without modifying anything.
   -OpenLoginWindows   Open login terminals ONLY for accounts that still need OAuth sign-in.
-  -SkipEnvUpdate      Do not update .env with AGY_PROFILE_COUNT / AGY_PROFILES / AGY_WSL_DISTRO / AGY_ACCOUNT_PROFILES.
+  -SkipEnvUpdate        Do not update .env with AGY_PROFILE_COUNT / AGY_PROFILES / AGY_WSL_DISTRO.
+  -WriteAccountProfiles Also write explicit AGY_ACCOUNT_PROFILES backend mappings into .env (overrides AGY_PROFILE_COUNT / AGY_PROFILES).
 
 What it does:
   1. When Count=1, skips WSL2 entirely and updates/checks the Windows primary profile only.
   2. When Count>=2 or WSL users are provided, checks WSL2 features & installs Ubuntu + curl, dbus-x11, libsecret-1-0, and gnome-keyring.
   3. Creates each Linux user (e.g. agy2..agyN or custom names), installs Linux 'agy' CLI per user, and configures auto-unlock gnome-keyring in ~/.bashrc.
-  4. Updates .env with AGY_PROFILE_COUNT, AGY_PROFILES (when -Users used), AGY_WSL_DISTRO, and AGY_ACCOUNT_PROFILES (keeping existing secrets intact).
+  4. Updates .env with AGY_PROFILE_COUNT, AGY_PROFILES (when -Users used), and AGY_WSL_DISTRO (keeping existing secrets intact; writes AGY_ACCOUNT_PROFILES only when -WriteAccountProfiles is specified).
 "@
     exit 0
 }
@@ -98,51 +100,23 @@ elseif ($hasExplicitCount) {
     }
 }
 else {
-    $envFile = Join-Path $RepoRoot '.env'
-    $detectedWslUsers = New-Object System.Collections.Generic.List[string]
-    $detectedSinglePrimary = $false
-    if (Test-Path -LiteralPath $envFile) {
-        $envLines = Get-Content -LiteralPath $envFile -Encoding UTF8
-        $profileLine = $envLines | Where-Object { $_ -match '^\s*AGY_ACCOUNT_PROFILES\s*=' } | Select-Object -First 1
-        $profilesLine = $envLines | Where-Object { $_ -match '^\s*AGY_PROFILES\s*=' } | Select-Object -First 1
-        $wslLine = $envLines | Where-Object { $_ -match '^\s*AGY_WSL_ACCOUNTS\s*=' } | Select-Object -First 1
-        $countLine = $envLines | Where-Object { $_ -match '^\s*AGY_PROFILE_COUNT\s*=' } | Select-Object -First 1
+    . (Join-Path $ScriptDir 'resolve-config.ps1')
+    $ResolvedConfig = Get-AgyResolvedConfig -RepoRoot $RepoRoot
 
-        if ($profileLine -match '=(.+)$' -and -not [string]::IsNullOrWhiteSpace($Matches[1])) {
-            foreach ($entry in ($Matches[1].Trim() -split ';')) {
-                if ($entry -match '^\s*[^=]+=\s*wsl:[^:]+:([a-z_][a-z0-9_-]*)\s*$') {
-                    if (-not $detectedWslUsers.Contains($Matches[1])) {
-                        $detectedWslUsers.Add($Matches[1])
-                    }
-                }
-            }
-        }
-        elseif ($profilesLine -match '=(.+)$' -and -not [string]::IsNullOrWhiteSpace($Matches[1])) {
-            $usedCustomNames = $true
-            foreach ($entry in ($Matches[1].Trim() -split '[,;\s]+')) {
-                $clean = $entry.Trim().ToLowerInvariant()
-                if ($clean -and $clean -ne 'primary' -and -not $detectedWslUsers.Contains($clean)) {
-                    $detectedWslUsers.Add($clean)
-                }
-            }
-            if ($detectedWslUsers.Count -eq 0) { $detectedSinglePrimary = $true }
-        }
-        elseif ($wslLine -match '=(.+)$' -and -not [string]::IsNullOrWhiteSpace($Matches[1])) {
-            foreach ($entry in ($Matches[1].Trim() -split '[,;\s]+')) {
-                $clean = $entry.Trim().ToLowerInvariant()
-                if ($clean -and $clean -ne 'primary' -and -not $detectedWslUsers.Contains($clean)) {
-                    $detectedWslUsers.Add($clean)
-                }
-            }
-        }
-        elseif ($countLine -match '=\s*(\d+)\s*$') {
-            $envCount = [int]$Matches[1]
-            if ($envCount -le 1) {
-                $detectedSinglePrimary = $true
-            }
-            else {
-                for ($i = 2; $i -le $envCount; $i++) {
-                    $detectedWslUsers.Add("agy$i")
+    if (-not $PSBoundParameters.ContainsKey('Distro') -and $ResolvedConfig.agyWslDistro) {
+        $Distro = [string]$ResolvedConfig.agyWslDistro
+    }
+
+    $detectedWslUsers = New-Object System.Collections.Generic.List[string]
+    $resolvedProfiles = @($ResolvedConfig.agyProfiles | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ })
+
+    if ($ResolvedConfig.agyAccountProfiles) {
+        foreach ($prop in $ResolvedConfig.agyAccountProfiles.PSObject.Properties) {
+            $prof = $prop.Value
+            if ($prof -and $prof.backend -eq 'wsl') {
+                $wslUser = if ($prof.wslUser) { ([string]$prof.wslUser).Trim().ToLowerInvariant() } else { ([string]$prop.Name).Trim().ToLowerInvariant() }
+                if ($wslUser -and -not $detectedWslUsers.Contains($wslUser)) {
+                    $detectedWslUsers.Add($wslUser)
                 }
             }
         }
@@ -150,19 +124,15 @@ else {
 
     if ($detectedWslUsers.Count -gt 0) {
         $Users = $detectedWslUsers.ToArray()
-        $ProfileNames = @('primary') + $Users
-    }
-    elseif ($Status -and $detectedSinglePrimary) {
-        $Users = @()
-        $ProfileNames = @('primary')
-    }
-    elseif ($Status) {
-        $Users = @()
-        $ProfileNames = @('primary')
+        $ProfileNames = if ($resolvedProfiles.Count -gt 0) { $resolvedProfiles } else { @('primary') + $Users }
+        $expectedDefaultNames = @('primary') + @(2..$ProfileNames.Count | ForEach-Object { "agy$_" })
+        if (($ProfileNames -join ',') -ne ($expectedDefaultNames -join ',')) {
+            $usedCustomNames = $true
+        }
     }
     else {
-        $Users = @('agy2', 'agy3')
-        $ProfileNames = @('primary', 'agy2', 'agy3')
+        $Users = @()
+        $ProfileNames = @('primary')
     }
 }
 
@@ -455,7 +425,8 @@ function Update-PoolEnvSettings {
         [string]$DistroName,
         [string[]]$WslUsers,
         [string[]]$AllProfileNames,
-        [bool]$IncludeCustomNames
+        [bool]$IncludeCustomNames,
+        [bool]$WriteExplicitAccountProfiles = $false
     )
     $envPath = Join-Path $RepoDir '.env'
     $totalCount = 1 + $WslUsers.Count
@@ -492,16 +463,21 @@ function Update-PoolEnvSettings {
     $lines = & $upsertKey $lines 'AGY_PROFILE_COUNT' "$totalCount"
     $lines = & $upsertKey $lines 'AGY_PROFILES' $customProfilesValue
     $lines = & $upsertKey $lines 'AGY_WSL_DISTRO' $DistroName
-    $lines = & $upsertKey $lines 'AGY_ACCOUNT_PROFILES' $profileValue
+    if ($WriteExplicitAccountProfiles) {
+        $lines = & $upsertKey $lines 'AGY_ACCOUNT_PROFILES' $profileValue
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($envPath, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, $utf8NoBom)
-    Write-Host "[ok] Updated $envPath -> AGY_PROFILE_COUNT=$totalCount$(if ($customProfilesValue) { ", AGY_PROFILES=$customProfilesValue" })$(if ($profileValue) { ", AGY_ACCOUNT_PROFILES=$profileValue" })" -ForegroundColor Green
+    Write-Host "[ok] Updated $envPath -> AGY_PROFILE_COUNT=$totalCount$(if ($customProfilesValue) { ", AGY_PROFILES=$customProfilesValue" }), AGY_WSL_DISTRO=$DistroName$(if ($WriteExplicitAccountProfiles -and $profileValue) { ", AGY_ACCOUNT_PROFILES=$profileValue" })" -ForegroundColor Green
 }
 
 if ($Users.Count -eq 0) {
-    Write-Host '[ok] Single-profile Windows mode (-Count 1): skipping WSL2 provisioning.' -ForegroundColor Green
+    Write-Host '[ok] Single-profile Windows mode (AGY_PROFILE_COUNT=1): skipping WSL2 provisioning.' -ForegroundColor Green
+    if (-not $hasExplicitCount -and -not $hasExplicitUsers) {
+        Write-Host '     To provision multiple WSL2 accounts, re-run with -Count <N> (e.g. .\scripts\setup-wsl-agy-users.ps1 -Count 3) or set AGY_PROFILE_COUNT > 1 in .env.' -ForegroundColor DarkCyan
+    }
     if (-not $SkipEnvUpdate) {
-        Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
+        Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames -WriteExplicitAccountProfiles $WriteAccountProfiles.IsPresent
     }
     $loginState = Show-PoolLoginStatus -DistroName $Distro -WslUsers @()
     Open-MissingAgyLoginWindows -DistroName $Distro -PrimaryNeedsLogin $loginState.PrimaryNeedsLogin -WslNeedsLogin @()
@@ -705,8 +681,8 @@ fi
 }
 
 if (-not $SkipEnvUpdate) {
-    Write-Host '[5/5] Updating .env with AGY_PROFILE_COUNT, AGY_PROFILES, AGY_WSL_DISTRO, and AGY_ACCOUNT_PROFILES...' -ForegroundColor Cyan
-    Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames
+    Write-Host '[5/5] Updating .env with AGY_PROFILE_COUNT, AGY_PROFILES, and AGY_WSL_DISTRO...' -ForegroundColor Cyan
+    Update-PoolEnvSettings -RepoDir $RepoRoot -DistroName $Distro -WslUsers $Users -AllProfileNames $ProfileNames -IncludeCustomNames $usedCustomNames -WriteExplicitAccountProfiles $WriteAccountProfiles.IsPresent
 }
 
 $loginState = Show-PoolLoginStatus -DistroName $Distro -WslUsers $Users

@@ -171,7 +171,7 @@ try {
     # 1. Check Node.js and npm
     $nodePath = Resolve-ExecutablePath -Names @('node')
     if (-not $nodePath) {
-        Write-Host '[error] Node.js (>= 20) is not installed or not on PATH.' -ForegroundColor Red
+        Write-Host '[error] Node.js (>= 22) is not installed or not on PATH.' -ForegroundColor Red
         Write-Host '        Install Node.js LTS from https://nodejs.org/ or run: winget install OpenJS.NodeJS.LTS'
         exit 1
     }
@@ -181,8 +181,8 @@ try {
     if ($nodeVersionRaw -match '^v(\d+)\.') {
         $nodeMajor = [int]$Matches[1]
     }
-    if ($nodeMajor -lt 20) {
-        Write-Host "[error] Node.js >= 20 is required (found $nodeVersionRaw at $nodePath)." -ForegroundColor Red
+    if ($nodeMajor -lt 22) {
+        Write-Host "[error] Node.js >= 22 is required (found $nodeVersionRaw at $nodePath)." -ForegroundColor Red
         exit 1
     }
     Write-Host "[ok] node: $nodeVersionRaw ($nodePath)" -ForegroundColor Green
@@ -233,6 +233,8 @@ try {
         Protect-PrivatePathAcl -TargetPath $envPath
     }
 
+    $dotEnv = Read-DotEnvFile -FilePath $envPath
+
     $dataDirPath = if ($dotEnv.ContainsKey('DATA_DIR') -and -not [string]::IsNullOrWhiteSpace($dotEnv['DATA_DIR'])) {
         [System.IO.Path]::GetFullPath((Join-Path $ScriptDir $dotEnv['DATA_DIR']))
     }
@@ -243,8 +245,6 @@ try {
         New-Item -ItemType Directory -Path $dataDirPath -Force | Out-Null
     }
     Protect-PrivatePathAcl -TargetPath $dataDirPath -IsDirectory
-
-    $dotEnv = Read-DotEnvFile -FilePath $envPath
 
     # 3. Resolve tunnel mode & check required tunnel CLI
     $envTunnelMode = if ($dotEnv.ContainsKey('TUNNEL_MODE')) { $dotEnv['TUNNEL_MODE'].Trim().ToLowerInvariant() } else { '' }
@@ -402,6 +402,15 @@ try {
         exit 1
     }
 
+    # Resolve operational configuration via the compiled Node CLI helper
+    . (Join-Path $ScriptDir 'scripts\resolve-config.ps1')
+    $resolvedCfg = Get-AgyResolvedConfig -RepoRoot $ScriptDir -NodePath $nodePath
+    $dataDirPath = [string]$resolvedCfg.dataDir
+    if (-not (Test-Path -LiteralPath $dataDirPath)) {
+        New-Item -ItemType Directory -Path $dataDirPath -Force | Out-Null
+    }
+    Protect-PrivatePathAcl -TargetPath $dataDirPath -IsDirectory
+
     # 7. Stop any stale AGY MCP bridge already holding the target port cleanly
     $existingListeners = @(Get-NetTCPConnection -LocalPort $effectivePort -State Listen -ErrorAction SilentlyContinue)
     if ($existingListeners.Count -gt 0) {
@@ -430,7 +439,7 @@ try {
     }
 
     # 8. Start Node server in background and wait for /healthz
-    $logsDir = Join-Path $ScriptDir 'logs'
+    $logsDir = [string]$resolvedCfg.auditLogDir
     if (-not (Test-Path -LiteralPath $logsDir)) {
         New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
     }
@@ -480,12 +489,11 @@ try {
         Write-Host '[auth] OAuth consent requires OAUTH_APPROVAL_SECRET from .env.' -ForegroundColor Cyan
     }
     else {
-        $dataDirRel = if ($dotEnv.ContainsKey('DATA_DIR') -and -not [string]::IsNullOrWhiteSpace($dotEnv['DATA_DIR'])) { $dotEnv['DATA_DIR'] } else { './data' }
-        Write-Host "[auth] OAUTH_APPROVAL_SECRET is unset; inspect $dataDirRel/oauth-approval-secret.txt for this session's passphrase." -ForegroundColor Cyan
+        Write-Host "[auth] OAUTH_APPROVAL_SECRET is unset; inspect $(Join-Path $dataDirPath 'oauth-approval-secret.txt') for this session's passphrase." -ForegroundColor Cyan
     }
 
-    $cdpPort = if ($dotEnv.ContainsKey('AGY_CDP_PORT') -and ($dotEnv['AGY_CDP_PORT'] -as [int]) -ge 0) { [int]$dotEnv['AGY_CDP_PORT'] } else { 9222 }
-    $cdpHost = if ($dotEnv.ContainsKey('AGY_CDP_HOST') -and -not [string]::IsNullOrWhiteSpace($dotEnv['AGY_CDP_HOST'])) { $dotEnv['AGY_CDP_HOST'].Trim() } else { '127.0.0.1' }
+    $cdpPort = [int]$resolvedCfg.cdpPort
+    $cdpHost = [string]$resolvedCfg.cdpHost
     if ($LaunchAntigravityCdp -and $cdpPort -gt 0) {
         $cdpLauncher = Join-Path $ScriptDir 'launch-antigravity-cdp.ps1'
         if (Test-Path -LiteralPath $cdpLauncher) {
