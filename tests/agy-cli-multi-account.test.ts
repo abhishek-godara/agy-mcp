@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -52,6 +53,13 @@ function decodeBase64PayloadFromPs1(scriptContent: string): Record<string, unkno
 describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   const closers: Array<() => Promise<void>> = [];
   const tempRoots: string[] = [];
+
+  async function createCanonicalTempDir(prefix: string): Promise<string> {
+    const rawDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), prefix));
+    const canonicalDir = fs.realpathSync.native(rawDir);
+    tempRoots.push(canonicalDir);
+    return canonicalDir;
+  }
 
   afterEach(async () => {
     while (closers.length > 0) {
@@ -196,8 +204,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('runs 3 accounts (primary Windows + agy2 WSL + agy3 WSL) simultaneously without window hijacking', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-multi-acc-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-multi-acc-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const proj1 = path.join(workspaceRoot, 'proj-one');
     const proj2 = path.join(workspaceRoot, 'proj-two');
@@ -413,8 +420,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('isolates two OAuth clientIds over StreamableHTTP and persists account bindings', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-oauth-clients-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-oauth-clients-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const dirA = path.join(workspaceRoot, 'repo-a');
     const dirB = path.join(workspaceRoot, 'repo-b');
@@ -629,8 +635,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('coordinates 8-account exclusive leases, anti-hijacking, quota failover, and 0-RAM shutdown', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-pool-8acc-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-pool-8acc-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const dir1 = path.join(workspaceRoot, 'project-alpha');
     const dir2 = path.join(workspaceRoot, 'project-beta');
@@ -956,8 +961,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
     ).toBe('pro2@example.com');
     expect(extractAuthEmailFromLines(['You are not logged into Antigravity.'])).toBeUndefined();
 
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-email-pool-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-email-pool-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const dataDir = path.join(rootDir, 'data');
     const auditLogDir = path.join(rootDir, 'logs');
@@ -1046,8 +1050,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('pre-seeds trustedWorkspaces before Windows launch and tiles 4th quadrant + 5th maximize on top', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-trust-tile5-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-trust-tile5-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const projMain = path.join(workspaceRoot, 'proj-main');
     const projExtra = path.join(workspaceRoot, 'proj-extra');
@@ -1169,8 +1172,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('enforces strict visible mode, Main Admin vs folder-restricted Gemini clients, --sandbox containment, and full exchange logs', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-acl-logs-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-acl-logs-');
     const workspaceRoot = path.join(rootDir, 'workspaces');
     const dirA = path.join(workspaceRoot, 'project-a');
     const dirB = path.join(workspaceRoot, 'project-b');
@@ -1449,8 +1451,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('supports multiple parallel Gemini Web chats under the same Google account AND multiple tiled windows on the same CLI account across different projects or conversations', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-same-acct-chats-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-same-acct-chats-');
     const workspaceRoot = path.join(rootDir, 'workspaces');
     const comp1 = path.join(workspaceRoot, 'research-proj-1');
     const comp2 = path.join(workspaceRoot, 'research-proj-2');
@@ -1691,8 +1692,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('parses AGY_ACCOUNT_LANES, routes Research vs Dev lanes, pulls Reserve on failover, enforces allowed_accounts, and reports utilization', async () => {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-lanes-reserve-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-lanes-reserve-');
     const workspaceRoot = rootDir;
     const researchDir = path.join(workspaceRoot, 'Research', 'exp-a');
     const appCoreDir = path.join(workspaceRoot, 'app-core');
@@ -1928,8 +1928,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
     expect(wslBoot).toContain('rm -f "$0"');
     expect(wslBoot).toContain('$HOME/.gemini/bin');
 
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-email-cache-'));
-    tempRoots.push(rootDir);
+    const rootDir = await createCanonicalTempDir('agy-email-cache-');
     const workspaceRoot = path.join(rootDir, 'workspace');
     const dataDir = path.join(rootDir, 'data');
     const auditLogDir = path.join(rootDir, 'logs');
@@ -2024,8 +2023,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('rejects prompt delivery when focus/batch fails (sent: false, effort not mutated)', async () => {
-    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-focus-fail-'));
-    tempRoots.push(tmpDir);
+    const tmpDir = await createCanonicalTempDir('agy-focus-fail-');
     const dataDir = path.join(tmpDir, 'data');
     const logsDir = path.join(tmpDir, 'logs');
     await fsPromises.mkdir(dataDir, { recursive: true });
@@ -2126,8 +2124,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('verifies /effort <tier> via logFile and retries Enter once if unconfirmed', async () => {
-    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-effort-verify-'));
-    tempRoots.push(tmpDir);
+    const tmpDir = await createCanonicalTempDir('agy-effort-verify-');
     const dataDir = path.join(tmpDir, 'data');
     const logsDir = path.join(tmpDir, 'logs');
     await fsPromises.mkdir(dataDir, { recursive: true });
@@ -2235,8 +2232,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('defaults to AGY_PROFILE_COUNT=1 (Windows primary only, zero WSL2 required)', async () => {
-    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-profile-1-'));
-    tempRoots.push(tmpDir);
+    const tmpDir = await createCanonicalTempDir('agy-profile-1-');
 
     const defaultCfg = loadConfig({});
     expect(defaultCfg.agyProfileCount).toBe(1);
@@ -2280,8 +2276,7 @@ describe('Multi-Account & WSL2 Per-User CLI Control', () => {
   });
 
   it('expands AGY_PROFILE_COUNT=4 to primary (Windows) + agy2..agy4 (WSL2) in config and pool-state', async () => {
-    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-profile-4-'));
-    tempRoots.push(tmpDir);
+    const tmpDir = await createCanonicalTempDir('agy-profile-4-');
 
     const cfg = loadConfig({
       DATA_DIR: path.join(tmpDir, 'data'),

@@ -1063,7 +1063,7 @@ describe('Phase 2 Security Hardening Regressions', () => {
       symlinkCreated = false;
     }
     if (symlinkCreated) {
-      await expect(backupFile(linkFile)).rejects.toThrow(/symlink|reparse/i);
+      await expect(backupFile(linkFile)).rejects.toThrow(/symbolic link|symlink|reparse/i);
     }
 
     // SEC-01: restrictPathToCurrentUser succeeds cleanly on private files
