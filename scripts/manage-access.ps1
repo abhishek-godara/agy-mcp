@@ -33,9 +33,12 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$DataDir = if ($env:DATA_DIR) { $env:DATA_DIR } else { Join-Path $RepoRoot 'data' }
-$LogsDir = if ($env:AUDIT_LOG_DIR) { $env:AUDIT_LOG_DIR } else { Join-Path $RepoRoot 'logs' }
-$PolicyPath = Join-Path $DataDir 'access-policy.json'
+. (Join-Path $PSScriptRoot 'resolve-config.ps1')
+$ResolvedConfig = Get-AgyResolvedConfig -RepoRoot $RepoRoot
+$DataDir = [string]$ResolvedConfig.dataDir
+$LogsDir = [string]$ResolvedConfig.auditLogDir
+$DefaultPolicyMode = if ($ResolvedConfig.defaultPolicy) { [string]$ResolvedConfig.defaultPolicy } else { 'first_admin_restrict_others' }
+$PolicyPath = if ($ResolvedConfig.accessPolicyPath) { [string]$ResolvedConfig.accessPolicyPath } else { Join-Path $DataDir 'access-policy.json' }
 
 function Ensure-Directory([string]$DirPath) {
   if (-not (Test-Path -LiteralPath $DirPath)) {
@@ -46,19 +49,19 @@ function Ensure-Directory([string]$DirPath) {
 function Load-PolicyStore {
   if (-not (Test-Path -LiteralPath $PolicyPath)) {
     return [ordered]@{
-      defaultPolicy = 'open'
+      defaultPolicy = $DefaultPolicyMode
       clients = [ordered]@{}
     }
   }
   $rawText = Get-Content -LiteralPath $PolicyPath -Raw -Encoding UTF8
   if ([string]::IsNullOrWhiteSpace($rawText)) {
     return [ordered]@{
-      defaultPolicy = 'open'
+      defaultPolicy = $DefaultPolicyMode
       clients = [ordered]@{}
     }
   }
   $parsed = $rawText | ConvertFrom-Json
-  $mode = if ($parsed.defaultPolicy) { [string]$parsed.defaultPolicy } else { 'open' }
+  $mode = if ($parsed.defaultPolicy) { [string]$parsed.defaultPolicy } else { $DefaultPolicyMode }
   $clients = [ordered]@{}
   if ($parsed.clients) {
     foreach ($prop in $parsed.clients.PSObject.Properties) {

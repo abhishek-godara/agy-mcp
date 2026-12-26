@@ -23,40 +23,29 @@ Options:
 }
 
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$envPath = Join-Path $ScriptDir '.env'
+. (Join-Path $ScriptDir 'scripts\resolve-config.ps1')
+$ResolvedConfig = Get-AgyResolvedConfig -RepoRoot $ScriptDir
 
-$cdpHost = '127.0.0.1'
-$effectivePort = 9222
-$configuredExe = $null
-
-if (Test-Path -LiteralPath $envPath) {
-    foreach ($rawLine in (Get-Content -LiteralPath $envPath -Encoding UTF8)) {
-        $line = $rawLine.Trim()
-        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) { continue }
-        $idx = $line.IndexOf('=')
-        if ($idx -lt 1) { continue }
-        $k = $line.Substring(0, $idx).Trim()
-        $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
-        if ($k -eq 'AGY_CDP_HOST' -and -not [string]::IsNullOrWhiteSpace($v)) {
-            $cdpHost = if ($v.ToLowerInvariant() -eq 'localhost') { '127.0.0.1' } else { $v }
-        }
-        elseif ($k -eq 'AGY_CDP_PORT' -and ($v -as [int]) -gt 0) {
-            $effectivePort = [int]$v
-        }
-        elseif ($k -eq 'AGY_DESKTOP_EXE' -and -not [string]::IsNullOrWhiteSpace($v)) {
-            $configuredExe = $v
-        }
-    }
-}
+$cdpHost = [string]$ResolvedConfig.cdpHost
+$effectivePort = [int]$ResolvedConfig.cdpPort
+$configuredExe = if ($ResolvedConfig.desktopExe) { [string]$ResolvedConfig.desktopExe } else { $null }
 
 if ($CdpPort -gt 0) {
     $effectivePort = $CdpPort
+}
+
+if ($effectivePort -le 0) {
+    Write-Host '[error] CDP is disabled (AGY_CDP_PORT=0). Set AGY_CDP_PORT > 0 in .env or pass -CdpPort 9222.' -ForegroundColor Red
+    exit 1
 }
 
 $normalizedCdpHost = $cdpHost.Trim().ToLowerInvariant()
 if ($normalizedCdpHost -notin @('127.0.0.1', 'localhost', '::1', '[::1]')) {
     Write-Host "[error] Refusing non-loopback AGY_CDP_HOST '$cdpHost'. Only 127.0.0.1, localhost, or ::1 is permitted." -ForegroundColor Red
     exit 1
+}
+if ($normalizedCdpHost -eq '::1') {
+    $cdpHost = '[::1]'
 }
 
 $versionUrl = "http://${cdpHost}:${effectivePort}/json/version"

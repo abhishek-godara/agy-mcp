@@ -58,8 +58,10 @@ export interface CallerAccessContext {
     | 'policy_open';
 }
 
+export const DEFAULT_ACCESS_POLICY_MODE: AccessPolicyDefaultMode = 'first_admin_restrict_others';
+
 const DEFAULT_POLICY_STORE: AccessPolicyStore = {
-  defaultPolicy: 'first_admin_restrict_others',
+  defaultPolicy: DEFAULT_ACCESS_POLICY_MODE,
   clients: {},
 };
 
