@@ -21,6 +21,7 @@ import { normalizeWinPathForCompare, readJsonFileOrDefault } from '../../utils/f
 import { maskSensitiveString } from '../../utils/logger.js';
 import type { GuiHelperExecFn } from '../gui-tools.js';
 import { jsonResult } from '../tool-result.js';
+import { resolveEffectiveToolProfile } from '../tool-visibility.js';
 import { ensureWindowsTrustedWorkspaces } from './launcher-script.js';
 import {
   detectSessionQuotaInLines,
@@ -1182,6 +1183,7 @@ export async function handleAccessControlTool(
     allowed_folders?: string[];
     allowed_accounts?: string[];
     assigned_account?: string;
+    tool_profile?: string;
     default_policy?: 'open' | 'first_admin_restrict_others' | 'deny_unassigned';
     log_type?: 'both' | 'audit' | 'exchanges';
     account?: string;
@@ -1196,6 +1198,7 @@ export async function handleAccessControlTool(
       action: 'who_am_i',
       strict_visible_mode: config.agyStrictVisibleMode,
       enforce_client_acls: config.agyEnforceClientAcls,
+      effective_tool_profile: resolveEffectiveToolProfile(config, callerAccess),
       caller_access: callerAccess,
     });
   }
@@ -1210,6 +1213,10 @@ export async function handleAccessControlTool(
       action: 'status',
       strict_visible_mode: config.agyStrictVisibleMode,
       enforce_client_acls: config.agyEnforceClientAcls,
+      default_tool_profile: config.agyToolProfile,
+      ...(config.agyRestrictedToolProfile
+        ? { restricted_tool_profile: config.agyRestrictedToolProfile }
+        : {}),
       default_policy: policy.defaultPolicy,
       env_admin_client_ids: config.agyAdminClientIds,
       caller_access: callerAccess,
@@ -1339,6 +1346,7 @@ export async function handleAccessControlTool(
     allowedFolders: normalizedFolders,
     ...(normalizedAccounts !== undefined ? { allowedAccounts: normalizedAccounts } : {}),
     ...(args.assigned_account !== undefined ? { assignedAccount: args.assigned_account } : {}),
+    ...(args.tool_profile !== undefined ? { toolProfile: args.tool_profile } : {}),
     ...(args.default_policy ? { setDefaultPolicy: args.default_policy } : {}),
   });
 
@@ -1365,6 +1373,7 @@ export async function handleAccessControlTool(
       allowed_folders: savedRule.allowedFolders,
       ...(savedRule.allowedAccounts?.length ? { allowed_accounts: savedRule.allowedAccounts } : {}),
       ...(savedRule.assignedAccount ? { assigned_account: savedRule.assignedAccount } : {}),
+      ...(savedRule.toolProfile ? { tool_profile: savedRule.toolProfile } : {}),
     },
   });
 

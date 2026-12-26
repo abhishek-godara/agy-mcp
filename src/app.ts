@@ -23,6 +23,7 @@ import { createOAuthProvider, type AgyOAuthProvider } from './oauth/provider.js'
 import { createOAuthRouter, requireMcpAuth } from './oauth/router.js';
 import type { OAuthStore } from './oauth/store.js';
 import type { OAuthRouterOptions } from './oauth/types.js';
+import { resolveCallerAccess } from './security/access-policy.js';
 import { createLogger } from './utils/logger.js';
 
 const log = createLogger('bridge-app');
@@ -311,10 +312,15 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
       return;
     }
 
+    const callerAccess = await resolveCallerAccess(resolvedConfig, {
+      authInfo: { clientId: ownerClientId },
+    });
+
     const server = createAgyMcpServer({
       config: resolvedConfig,
       jobManager,
       execAgyVersion: options.execAgyVersion,
+      callerAccess,
     });
 
     const transport = new StreamableHTTPServerTransport({

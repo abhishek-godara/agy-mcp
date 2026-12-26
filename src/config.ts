@@ -11,6 +11,7 @@ import {
   WSL_DISTRO_PATTERN,
   WSL_USER_PATTERN,
 } from './utils/patterns.js';
+import { normalizeToolProfile } from './tools/tool-visibility.js';
 
 dotenv.config({ quiet: true });
 
@@ -77,6 +78,8 @@ export interface AppConfig {
   agyEnforceClientAcls: boolean;
   agyEnforceClientAclsExplicit?: boolean;
   agyAdminClientIds: string[];
+  agyToolProfile: string;
+  agyRestrictedToolProfile?: string;
   agyTaskTimeoutMs: number;
   jobRingBufferLines: number;
   logLevel: LogLevel;
@@ -327,6 +330,8 @@ const RawEnvSchema = z.object({
   AGY_STRICT_VISIBLE_MODE: z.string().optional(),
   AGY_ENFORCE_CLIENT_ACLS: z.string().optional(),
   AGY_ADMIN_CLIENT_IDS: z.string().optional(),
+  AGY_TOOL_PROFILE: z.string().optional(),
+  AGY_RESTRICTED_TOOL_PROFILE: z.string().optional(),
   AGY_TASK_TIMEOUT_MS: z.coerce
     .number()
     .int('AGY_TASK_TIMEOUT_MS must be an integer')
@@ -927,6 +932,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const agyAdminClientIds = raw.AGY_ADMIN_CLIENT_IDS
     ? Array.from(new Set(splitDelimitedList(raw.AGY_ADMIN_CLIENT_IDS)))
     : [];
+  const agyToolProfile = normalizeToolProfile(raw.AGY_TOOL_PROFILE) ?? 'full';
+  const agyRestrictedToolProfile = normalizeToolProfile(raw.AGY_RESTRICTED_TOOL_PROFILE);
 
   return {
     port: raw.PORT,
@@ -970,6 +977,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     agyEnforceClientAcls,
     agyEnforceClientAclsExplicit,
     agyAdminClientIds,
+    agyToolProfile,
+    ...(agyRestrictedToolProfile ? { agyRestrictedToolProfile } : {}),
     agyTaskTimeoutMs: raw.AGY_TASK_TIMEOUT_MS,
     jobRingBufferLines: raw.JOB_RING_BUFFER_LINES,
     logLevel: raw.LOG_LEVEL,

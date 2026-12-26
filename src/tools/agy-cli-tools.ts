@@ -795,6 +795,14 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
           .max(48)
           .optional()
           .describe('Optional preferred or pinned CLI account slot for this client (e.g. "agy2", "auto")'),
+        tool_profile: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            'Optional tool visibility profile for this client (e.g. "full", "core", "workspace", "config", or comma-separated groups like "core,workspace")'
+          ),
         default_policy: z
           .enum(['open', 'first_admin_restrict_others', 'deny_unassigned'])
           .optional()
@@ -850,6 +858,7 @@ export function registerAgyCliTools(server: McpServer, deps: AgyCliToolsDeps): v
             ...(args.allowed_folders ? { allowed_folders: args.allowed_folders } : {}),
             ...(args.allowed_accounts ? { allowed_accounts: args.allowed_accounts } : {}),
             ...(args.assigned_account ? { assigned_account: args.assigned_account } : {}),
+            ...(args.tool_profile ? { tool_profile: args.tool_profile } : {}),
             ...(args.default_policy ? { default_policy: args.default_policy } : {}),
             ...(args.log_type ? { log_type: args.log_type } : {}),
             ...(args.status ? { status: args.status } : {}),

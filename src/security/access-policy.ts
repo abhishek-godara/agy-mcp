@@ -11,6 +11,7 @@ import {
 import { createAsyncMutex } from '../utils/async-lock.js';
 import { createLogger } from '../utils/logger.js';
 import { ACCOUNT_NAME_PATTERN, splitDelimitedList } from '../utils/patterns.js';
+import { normalizeToolProfile } from '../tools/tool-visibility.js';
 import { assertSafeBridgeFolderForRestricted, assertSafeWindowsPath } from './guardrails.js';
 
 const log = createLogger('access-policy');
@@ -26,6 +27,7 @@ export interface ClientAccessRule {
   allowedFolders: string[];
   allowedAccounts?: string[];
   assignedAccount?: string;
+  toolProfile?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -49,6 +51,7 @@ export interface CallerAccessContext {
   allowedFolders: string[];
   allowedAccounts?: string[];
   assignedAccount?: string;
+  toolProfile?: string;
   enforced: boolean;
   source:
     | 'local_unauthenticated'
@@ -179,6 +182,18 @@ async function loadAccessPolicyInternal(
             entry.allowedAccounts.filter((a): a is string => typeof a === 'string')
           )
         : undefined;
+      let toolProfile: string | undefined;
+      if (typeof entry.toolProfile === 'string' && entry.toolProfile.trim().length > 0) {
+        try {
+          toolProfile = normalizeToolProfile(entry.toolProfile);
+        } catch (err) {
+          log.warn('Dropping invalid toolProfile from loaded access policy', {
+            clientId: key,
+            toolProfile: entry.toolProfile,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       clients[key] = {
         clientId: typeof entry.clientId === 'string' ? entry.clientId : key,
         ...(typeof entry.label === 'string' && entry.label.trim() ? { label: entry.label.trim() } : {}),
@@ -189,6 +204,7 @@ async function loadAccessPolicyInternal(
         ...(typeof entry.assignedAccount === 'string' && entry.assignedAccount.trim()
           ? { assignedAccount: entry.assignedAccount.trim().toLowerCase() }
           : {}),
+        ...(toolProfile ? { toolProfile } : {}),
         createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
         updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
       };
@@ -228,6 +244,7 @@ export async function upsertClientAccessRule(opts: {
   allowedFolders?: readonly string[];
   allowedAccounts?: readonly string[];
   assignedAccount?: string;
+  toolProfile?: string;
   setDefaultPolicy?: AccessPolicyDefaultMode;
 }): Promise<AccessPolicyStore> {
   const clientId = opts.clientId.trim();
@@ -252,6 +269,11 @@ export async function upsertClientAccessRule(opts: {
         ? opts.assignedAccount.trim().toLowerCase() || undefined
         : existing?.assignedAccount;
 
+    const nextToolProfile =
+      opts.toolProfile !== undefined
+        ? normalizeToolProfile(opts.toolProfile)
+        : existing?.toolProfile;
+
     store.clients[clientId] = {
       clientId,
       role: opts.role,
@@ -272,6 +294,7 @@ export async function upsertClientAccessRule(opts: {
           ? { email: existing.email }
           : {}),
       ...(nextAssigned ? { assignedAccount: nextAssigned } : {}),
+      ...(nextToolProfile ? { toolProfile: nextToolProfile } : {}),
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
@@ -345,6 +368,7 @@ export async function resolveCallerAccess(
         ? { allowedAccounts: existingRule.allowedAccounts }
         : {}),
       ...(existingRule?.assignedAccount ? { assignedAccount: existingRule.assignedAccount } : {}),
+      ...(existingRule?.toolProfile ? { toolProfile: existingRule.toolProfile } : {}),
       enforced: aclsActive,
       source: 'env_admin',
     };
@@ -361,6 +385,7 @@ export async function resolveCallerAccess(
         ? { allowedAccounts: existingRule.allowedAccounts }
         : {}),
       ...(existingRule.assignedAccount ? { assignedAccount: existingRule.assignedAccount } : {}),
+      ...(existingRule.toolProfile ? { toolProfile: existingRule.toolProfile } : {}),
       enforced: aclsActive || existingRule.role === 'restricted',
       source: 'policy_rule',
     };
