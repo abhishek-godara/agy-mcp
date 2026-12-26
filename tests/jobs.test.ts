@@ -65,7 +65,9 @@ function createTempContext(): {
   geminiHomeDir: string;
   config: AppConfig;
 } {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-jobs-test-'));
+  const rootDir = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-jobs-test-'))
+  );
   const workspaceDir = path.join(rootDir, 'workspace');
   const projectDir = path.join(workspaceDir, 'demo-project');
   const dataDir = path.join(rootDir, 'data');
