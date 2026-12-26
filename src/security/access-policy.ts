@@ -3,10 +3,11 @@ import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import {
   assertInsideRoot,
-  atomicWriteFile,
   normalizeWinPathForCompare,
+  quarantineCorruptFile,
   readJsonFileOrDefault,
   restrictPathToCurrentUser,
+  writeFileWithBackup,
 } from '../utils/fs-safe.js';
 import { createAsyncMutex } from '../utils/async-lock.js';
 import { createLogger } from '../utils/logger.js';
@@ -131,8 +132,54 @@ async function loadAccessPolicyInternal(
 ): Promise<{ store: AccessPolicyStore; fileExists: boolean }> {
   const policyPath = path.join(dataDir, 'access-policy.json');
   const fileExists = fs.existsSync(policyPath);
-  const raw = await readJsonFileOrDefault<unknown>(policyPath, DEFAULT_POLICY_STORE);
+  let recoveredFromCorrupt = false;
+  let usedFailClosedDefault = false;
+
+  const raw = await readJsonFileOrDefault<unknown>(policyPath, DEFAULT_POLICY_STORE, {
+    retryPartialReads: true,
+    quarantineOnCorrupt: true,
+    fallbackToBackup: true,
+    onRecovery: (event) => {
+      recoveredFromCorrupt = true;
+      usedFailClosedDefault = event.usedDefault;
+      log.warn('Recovered corrupt access policy file', {
+        filePath: event.filePath,
+        quarantinePath: event.quarantinePath,
+        recoveredFromBackup: event.recoveredFromBackup,
+        usedFailClosedDefault: event.usedDefault,
+        reason: event.error.message,
+      });
+    },
+  });
+
+  if (usedFailClosedDefault) {
+    return {
+      store: { defaultPolicy: 'deny_unassigned', clients: {} },
+      fileExists: true,
+    };
+  }
+
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (fileExists || recoveredFromCorrupt) {
+      let quarantinePath: string | null = null;
+      if (!recoveredFromCorrupt) {
+        try {
+          quarantinePath = await quarantineCorruptFile(policyPath, {
+            restrictToCurrentUser: true,
+          });
+        } catch (err) {
+          log.warn('Failed to quarantine malformed access policy file', {
+            filePath: policyPath,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      log.warn('Access policy file had invalid root JSON shape; enforcing fail-closed fallback', {
+        filePath: policyPath,
+        quarantinePath,
+      });
+      return { store: { defaultPolicy: 'deny_unassigned', clients: {} }, fileExists: true };
+    }
     return { store: { defaultPolicy: DEFAULT_POLICY_STORE.defaultPolicy, clients: {} }, fileExists };
   }
   const obj = raw as Record<string, unknown>;
@@ -211,8 +258,15 @@ export async function saveAccessPolicy(
   store: AccessPolicyStore
 ): Promise<AccessPolicyStore> {
   const policyPath = path.join(dataDir, 'access-policy.json');
-  await atomicWriteFile(policyPath, `${JSON.stringify(store, null, 2)}\n`);
+  const { backupPath } = await writeFileWithBackup(
+    policyPath,
+    `${JSON.stringify(store, null, 2)}\n`,
+    { encoding: 'utf8', backup: true }
+  );
   await restrictPathToCurrentUser(policyPath);
+  if (backupPath) {
+    await restrictPathToCurrentUser(backupPath);
+  }
   return store;
 }
 

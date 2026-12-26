@@ -30,8 +30,40 @@ export interface WriteWithBackupOptions {
   encoding?: BufferEncoding;
 }
 
+export class JsonParseError extends Error {
+  readonly code = 'ERR_INVALID_JSON';
+  readonly filePath: string;
+
+  constructor(message: string, filePath: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'JsonParseError';
+    this.filePath = filePath;
+  }
+}
+
+export interface RetryPartialReadsOptions {
+  maxAttempts?: number;
+  maxWaitMs?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+export interface JsonRecoveryEvent {
+  filePath: string;
+  reason: 'corrupt_json';
+  error: Error;
+  quarantinePath: string | null;
+  backupPath: string | null;
+  recoveredFromBackup: boolean;
+  usedDefault: boolean;
+}
+
 export interface ReadJsonOptions {
   allowedRoot?: string;
+  retryPartialReads?: boolean | RetryPartialReadsOptions;
+  quarantineOnCorrupt?: boolean;
+  fallbackToBackup?: boolean;
+  onRecovery?: (event: JsonRecoveryEvent) => void | Promise<void>;
 }
 
 export interface WriteJsonOptions extends WriteWithBackupOptions {
@@ -292,6 +324,58 @@ export async function backupFile(filePath: string): Promise<string | null> {
 }
 
 /**
+ * Copies a corrupt file to a deduplicated `<filePath>.corrupt.<timestamp>.<pid>.bak`
+ * quarantine path so repeated failures never overwrite prior evidence.
+ * Rejects symlinks and directories before writing quarantine backups.
+ */
+export async function quarantineCorruptFile(
+  filePath: string,
+  options?: { allowedRoot?: string; restrictToCurrentUser?: boolean }
+): Promise<string | null> {
+  const resolved = resolveJsonTarget(filePath, options?.allowedRoot);
+
+  let stat: fs.Stats;
+  try {
+    stat = await fsPromises.lstat(resolved);
+  } catch (err) {
+    if (getErrnoCode(err) === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to quarantine symbolic link: ${resolved}`);
+  }
+  if (stat.isDirectory()) {
+    throw new Error(`Cannot quarantine directory as a file: ${resolved}`);
+  }
+
+  let timestamp = Date.now();
+  let quarantinePath = `${resolved}.corrupt.${timestamp}.${process.pid}.bak`;
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const existingStat = await fsPromises.lstat(quarantinePath).catch((err: unknown) => {
+      if (getErrnoCode(err) === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    });
+    if (!existingStat) {
+      break;
+    }
+    timestamp += 1;
+    quarantinePath = `${resolved}.corrupt.${timestamp}.${process.pid}.bak`;
+  }
+
+  const existingBytes = await fsPromises.readFile(resolved);
+  await atomicWriteFile(quarantinePath, existingBytes);
+  if (options?.restrictToCurrentUser ?? true) {
+    await restrictPathToCurrentUser(quarantinePath);
+  }
+  return quarantinePath;
+}
+
+/**
  * Best-effort restriction of a sensitive Windows file or directory to the current user only
  * (`icacls <path> /inheritance:r /grant:r <user>:(F)`). No-op on POSIX (relies on 0o600/0o700).
  */
@@ -415,44 +499,100 @@ function resolveJsonTarget(filePath: string, allowedRoot?: string): string {
     : path.resolve(filePath);
 }
 
+function normalizeRetryPartialReadsOptions(
+  retryOption: ReadJsonOptions['retryPartialReads']
+): Required<RetryPartialReadsOptions> | null {
+  if (!retryOption) {
+    return null;
+  }
+  if (retryOption === true) {
+    return {
+      maxAttempts: 8,
+      maxWaitMs: 350,
+      initialDelayMs: 15,
+      maxDelayMs: 80,
+    };
+  }
+  return {
+    maxAttempts: Math.max(1, retryOption.maxAttempts ?? 8),
+    maxWaitMs: Math.max(0, retryOption.maxWaitMs ?? 350),
+    initialDelayMs: Math.max(1, retryOption.initialDelayMs ?? 15),
+    maxDelayMs: Math.max(1, retryOption.maxDelayMs ?? 80),
+  };
+}
+
 /**
  * Safely reads and parses a JSON file, stripping a leading UTF-8 BOM if present
  * and throwing descriptive errors on missing files or malformed JSON.
+ * Optionally retries transient empty/truncated reads with short bounded backoff.
  */
 export async function readJsonFile<T = unknown>(
   filePath: string,
   options?: ReadJsonOptions
 ): Promise<T> {
   const targetPath = resolveJsonTarget(filePath, options?.allowedRoot);
+  const retryCfg = normalizeRetryPartialReadsOptions(options?.retryPartialReads);
+  const maxAttempts = retryCfg ? retryCfg.maxAttempts : 1;
+  const startedAt = Date.now();
+  let delayMs = retryCfg ? retryCfg.initialDelayMs : 0;
 
-  let raw: string;
-  try {
-    raw = await fsPromises.readFile(targetPath, 'utf8');
-  } catch (err) {
-    const code = getErrnoCode(err);
-    if (code === 'ENOENT') {
-      const notFound = new Error(`JSON file not found: ${targetPath}`);
-      (notFound as Error & { code?: string }).code = 'ENOENT';
-      throw notFound;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let raw: string;
+    try {
+      raw = await fsPromises.readFile(targetPath, 'utf8');
+    } catch (err) {
+      const code = getErrnoCode(err);
+      if (code === 'ENOENT') {
+        const notFound = new Error(`JSON file not found: ${targetPath}`);
+        (notFound as Error & { code?: string }).code = 'ENOENT';
+        throw notFound;
+      }
+      const canRetryIo =
+        retryCfg !== null &&
+        attempt < maxAttempts &&
+        (code === 'EBUSY' || code === 'EPERM') &&
+        Date.now() - startedAt < retryCfg.maxWaitMs;
+      if (canRetryIo) {
+        const waitMs = Math.min(delayMs, Math.max(1, retryCfg.maxWaitMs - (Date.now() - startedAt)));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        delayMs = Math.min(retryCfg.maxDelayMs, delayMs * 2);
+        continue;
+      }
+      throw new Error(
+        `Failed to read JSON file "${targetPath}": ${err instanceof Error ? err.message : String(err)}`
+      );
     }
-    throw new Error(
-      `Failed to read JSON file "${targetPath}": ${err instanceof Error ? err.message : String(err)}`
-    );
+
+    const sanitized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    try {
+      return JSON.parse(sanitized) as T;
+    } catch (err) {
+      const parseError = new JsonParseError(
+        `Invalid JSON in "${targetPath}": ${err instanceof Error ? err.message : String(err)}`,
+        targetPath,
+        { cause: err }
+      );
+      const canRetryParse =
+        retryCfg !== null &&
+        attempt < maxAttempts &&
+        Date.now() - startedAt < retryCfg.maxWaitMs;
+      if (canRetryParse) {
+        const waitMs = Math.min(delayMs, Math.max(1, retryCfg.maxWaitMs - (Date.now() - startedAt)));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        delayMs = Math.min(retryCfg.maxDelayMs, delayMs * 2);
+        continue;
+      }
+      throw parseError;
+    }
   }
 
-  const sanitized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-  try {
-    return JSON.parse(sanitized) as T;
-  } catch (err) {
-    throw new Error(
-      `Invalid JSON in "${targetPath}": ${err instanceof Error ? err.message : String(err)}`
-    );
-  }
+  throw new JsonParseError(`Invalid JSON in "${targetPath}": failed after retries`, targetPath);
 }
 
 /**
  * Safely reads and parses a JSON file, returning `defaultValue` when the file
- * does not exist (`ENOENT`). Still throws on malformed JSON or I/O errors.
+ * does not exist (`ENOENT`). Throws on malformed JSON or I/O errors unless
+ * recovery options (`quarantineOnCorrupt` / `fallbackToBackup`) are enabled.
  */
 export async function readJsonFileOrDefault<T>(
   filePath: string,
@@ -465,7 +605,61 @@ export async function readJsonFileOrDefault<T>(
     if (getErrnoCode(err) === 'ENOENT') {
       return defaultValue;
     }
-    throw err;
+
+    const recoveryEnabled = Boolean(options?.quarantineOnCorrupt || options?.fallbackToBackup);
+    if (!recoveryEnabled || !(err instanceof JsonParseError)) {
+      throw err;
+    }
+
+    const targetPath = resolveJsonTarget(filePath, options?.allowedRoot);
+    let quarantinePath: string | null = null;
+    if (options?.quarantineOnCorrupt) {
+      quarantinePath = await quarantineCorruptFile(targetPath, {
+        allowedRoot: options?.allowedRoot,
+        restrictToCurrentUser: true,
+      });
+    }
+
+    const backupPath = options?.fallbackToBackup ? `${targetPath}.bak` : null;
+    if (backupPath) {
+      const backupStat = await fsPromises.lstat(backupPath).catch((statErr: unknown) => {
+        if (getErrnoCode(statErr) === 'ENOENT') {
+          return null;
+        }
+        return null;
+      });
+      if (backupStat && !backupStat.isSymbolicLink() && !backupStat.isDirectory()) {
+        try {
+          const recovered = await readJsonFile<T>(backupPath, {
+            allowedRoot: options?.allowedRoot,
+            retryPartialReads: options?.retryPartialReads,
+          });
+          await options?.onRecovery?.({
+            filePath: targetPath,
+            reason: 'corrupt_json',
+            error: err,
+            quarantinePath,
+            backupPath,
+            recoveredFromBackup: true,
+            usedDefault: false,
+          });
+          return recovered;
+        } catch {
+          // Backup file is also unreadable or corrupt; fall back to defaultValue
+        }
+      }
+    }
+
+    await options?.onRecovery?.({
+      filePath: targetPath,
+      reason: 'corrupt_json',
+      error: err,
+      quarantinePath,
+      backupPath,
+      recoveredFromBackup: false,
+      usedDefault: true,
+    });
+    return defaultValue;
   }
 }
 
