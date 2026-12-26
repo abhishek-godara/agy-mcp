@@ -177,7 +177,6 @@ export interface Logger {
   info(msg: string, meta?: Record<string, unknown>): void;
   warn(msg: string, meta?: Record<string, unknown>): void;
   error(msg: string, meta?: Record<string, unknown>): void;
-  child(bindings: LogContext): Logger;
 }
 
 let currentLogLevel: LogLevel = parseLogLevel(process.env.LOG_LEVEL);
@@ -235,10 +234,5 @@ export function createLogger(componentOrBindings: string | LogContext = {}): Log
     error(msg: string, meta?: Record<string, unknown>) {
       writeLogEntry('error', msg, bindings, meta);
     },
-    child(extra: LogContext) {
-      return createLogger({ ...bindings, ...extra });
-    },
   };
 }
-
-export const logger = createLogger();

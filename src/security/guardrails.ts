@@ -668,8 +668,6 @@ export async function runGuardedTool(
   }
 }
 
-export type GuardedToolContextInput = Omit<AuditedToolContext, 'tool'>;
-
 /**
  * Creates a scoped wrapper around `runGuardedTool` for a tool module to eliminate
  * repetitive `config` and default `category` boilerplate across handlers.
