@@ -31,3 +31,7 @@ jobs:
 
       - name: Run test suite
         run: npm test
+
+      - name: Run PowerShell launcher smoke tests
+        shell: pwsh
+        run: ./tests/start-bridge.Tests.ps1

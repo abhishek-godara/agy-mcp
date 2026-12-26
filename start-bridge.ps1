@@ -19,21 +19,25 @@ AGY MCP Bridge Launcher (Windows 11)
 Usage:
   .\start-bridge.ps1 [options]
 
+By default, bare .\start-bridge.ps1 starts the local MCP HTTP server without
+requiring a tunnel binary (unless a tunnel is configured in .env or via flags).
+
 Options:
   -Port <int>            Override HTTP server port (defaults to .env PORT or 3000)
   -Tailscale             Use a permanent Tailscale Funnel (also auto-selected when PUBLIC_BASE_URL is https://*.ts.net or TUNNEL_MODE=tailscale)
   -TunnelName <string>   Run a persistent named Cloudflare Tunnel ('cloudflared tunnel run <name>')
-  -QuickTunnel           Force an ephemeral Cloudflare Quick Tunnel ('cloudflared tunnel --url ...')
+  -QuickTunnel           Launch an ephemeral Cloudflare Quick Tunnel ('cloudflared tunnel --url ...')
   -SkipBuild             Skip 'npm run build' and run existing dist/index.js
-  -NoTunnel              Start the local MCP HTTP server without launching or checking any tunnel
+  -NoTunnel              Force local-only mode without launching or checking any tunnel (overrides .env tunnel settings)
   -LaunchAntigravityCdp  Ensure Antigravity Desktop is launched with --remote-debugging-port (calls launch-antigravity-cdp.ps1)
   -Help                  Show this help message and exit
 
 Examples:
-  .\start-bridge.ps1
-  .\start-bridge.ps1 -Tailscale
+  .\start-bridge.ps1                  # Local MCP server (default)
+  .\start-bridge.ps1 -Port 3001       # Local MCP server on a custom port
+  .\start-bridge.ps1 -Tailscale       # Remote HTTPS via Tailscale Funnel
   .\start-bridge.ps1 -TunnelName agy-mcp
-  .\start-bridge.ps1 -QuickTunnel
+  .\start-bridge.ps1 -QuickTunnel     # Ephemeral Cloudflare Quick Tunnel
   .\start-bridge.ps1 -NoTunnel -Port 3000
 "@
     exit 0
@@ -143,6 +147,75 @@ function Set-DotEnvLine {
     return $result.ToArray()
 }
 
+function Resolve-DataDirPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseDir,
+        [hashtable]$DotEnv = @{}
+    )
+    if ($DotEnv -and $DotEnv.ContainsKey('DATA_DIR') -and -not [string]::IsNullOrWhiteSpace($DotEnv['DATA_DIR'])) {
+        $configuredDataDir = $DotEnv['DATA_DIR'].Trim()
+        if ([System.IO.Path]::IsPathRooted($configuredDataDir)) {
+            return [System.IO.Path]::GetFullPath($configuredDataDir)
+        }
+        return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $configuredDataDir))
+    }
+    return (Join-Path $BaseDir 'data')
+}
+
+function Resolve-TunnelConfig {
+    param(
+        [hashtable]$DotEnv = @{},
+        [switch]$NoTunnel,
+        [switch]$QuickTunnel,
+        [string]$TunnelName = '',
+        [switch]$Tailscale
+    )
+    $envTunnelMode = if ($DotEnv -and $DotEnv.ContainsKey('TUNNEL_MODE')) { $DotEnv['TUNNEL_MODE'].Trim().ToLowerInvariant() } else { '' }
+    $envTunnelName = if ($DotEnv -and $DotEnv.ContainsKey('CLOUDFLARE_TUNNEL_NAME')) { $DotEnv['CLOUDFLARE_TUNNEL_NAME'].Trim() } else { '' }
+    $envPublicUrl = if ($DotEnv -and $DotEnv.ContainsKey('PUBLIC_BASE_URL')) { $DotEnv['PUBLIC_BASE_URL'].Trim() } else { '' }
+
+    $resolvedMode = 'none'
+    $resolvedName = $TunnelName
+
+    if ($NoTunnel) {
+        $resolvedMode = 'none'
+    }
+    elseif ($QuickTunnel) {
+        $resolvedMode = 'cloudflare-quick'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($TunnelName)) {
+        $resolvedMode = 'cloudflare-named'
+    }
+    elseif ($Tailscale) {
+        $resolvedMode = 'tailscale'
+    }
+    elseif ($envTunnelMode -eq 'tailscale') {
+        $resolvedMode = 'tailscale'
+    }
+    elseif ($envTunnelMode -eq 'cloudflare-named' -and -not [string]::IsNullOrWhiteSpace($envTunnelName)) {
+        $resolvedName = $envTunnelName
+        $resolvedMode = 'cloudflare-named'
+    }
+    elseif ($envTunnelMode -eq 'cloudflare-quick') {
+        $resolvedMode = 'cloudflare-quick'
+    }
+    elseif ($envTunnelMode -eq 'none') {
+        $resolvedMode = 'none'
+    }
+    elseif ($envPublicUrl -match '^https://[^/]+\.ts\.net(?:/.*)?$') {
+        $resolvedMode = 'tailscale'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($envTunnelName)) {
+        $resolvedName = $envTunnelName
+        $resolvedMode = 'cloudflare-named'
+    }
+
+    return [pscustomobject]@{
+        Mode       = $resolvedMode
+        TunnelName = $resolvedName
+    }
+}
+
 function Wait-BridgeProcess {
     param(
         [Parameter(Mandatory = $true)]$Process,
@@ -233,57 +306,24 @@ try {
         Protect-PrivatePathAcl -TargetPath $envPath
     }
 
-    $dataDirPath = if ($dotEnv.ContainsKey('DATA_DIR') -and -not [string]::IsNullOrWhiteSpace($dotEnv['DATA_DIR'])) {
-        [System.IO.Path]::GetFullPath((Join-Path $ScriptDir $dotEnv['DATA_DIR']))
-    }
-    else {
-        Join-Path $ScriptDir 'data'
-    }
+    $dotEnv = Read-DotEnvFile -FilePath $envPath
+
+    $dataDirPath = Resolve-DataDirPath -BaseDir $ScriptDir -DotEnv $dotEnv
     if (-not (Test-Path -LiteralPath $dataDirPath)) {
         New-Item -ItemType Directory -Path $dataDirPath -Force | Out-Null
     }
     Protect-PrivatePathAcl -TargetPath $dataDirPath -IsDirectory
 
-    $dotEnv = Read-DotEnvFile -FilePath $envPath
-
     # 3. Resolve tunnel mode & check required tunnel CLI
-    $envTunnelMode = if ($dotEnv.ContainsKey('TUNNEL_MODE')) { $dotEnv['TUNNEL_MODE'].Trim().ToLowerInvariant() } else { '' }
-    $envTunnelName = if ($dotEnv.ContainsKey('CLOUDFLARE_TUNNEL_NAME')) { $dotEnv['CLOUDFLARE_TUNNEL_NAME'].Trim() } else { '' }
     $envPublicUrl = if ($dotEnv.ContainsKey('PUBLIC_BASE_URL')) { $dotEnv['PUBLIC_BASE_URL'].Trim() } else { '' }
-
-    $resolvedTunnelMode = 'cloudflare-quick'
-    if ($NoTunnel) {
-        $resolvedTunnelMode = 'none'
-    }
-    elseif ($QuickTunnel) {
-        $resolvedTunnelMode = 'cloudflare-quick'
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($TunnelName)) {
-        $resolvedTunnelMode = 'cloudflare-named'
-    }
-    elseif ($Tailscale) {
-        $resolvedTunnelMode = 'tailscale'
-    }
-    elseif ($envTunnelMode -eq 'tailscale') {
-        $resolvedTunnelMode = 'tailscale'
-    }
-    elseif ($envTunnelMode -eq 'cloudflare-named' -and -not [string]::IsNullOrWhiteSpace($envTunnelName)) {
-        $TunnelName = $envTunnelName
-        $resolvedTunnelMode = 'cloudflare-named'
-    }
-    elseif ($envTunnelMode -eq 'cloudflare-quick') {
-        $resolvedTunnelMode = 'cloudflare-quick'
-    }
-    elseif ($envTunnelMode -eq 'none') {
-        $resolvedTunnelMode = 'none'
-    }
-    elseif ($envPublicUrl -match '^https://[^/]+\.ts\.net(?:/.*)?$') {
-        $resolvedTunnelMode = 'tailscale'
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($envTunnelName)) {
-        $TunnelName = $envTunnelName
-        $resolvedTunnelMode = 'cloudflare-named'
-    }
+    $tunnelConfig = Resolve-TunnelConfig `
+        -DotEnv $dotEnv `
+        -NoTunnel:$NoTunnel `
+        -QuickTunnel:$QuickTunnel `
+        -TunnelName $TunnelName `
+        -Tailscale:$Tailscale
+    $resolvedTunnelMode = $tunnelConfig.Mode
+    $TunnelName = $tunnelConfig.TunnelName
 
     $cloudflaredPath = $null
     $tailscalePath = $null
@@ -506,7 +546,8 @@ try {
     if ($resolvedTunnelMode -eq 'none') {
         Write-Host ''
         Write-Host "Local MCP endpoint: ${localBaseUrl}/mcp" -ForegroundColor Green
-        Write-Host 'Running in local-only mode (-NoTunnel). Press Ctrl+C to stop.'
+        Write-Host 'Running in local mode (no tunnel). Press Ctrl+C to stop.'
+        Write-Host '[tip] For remote HTTPS access, re-run with -Tailscale, -QuickTunnel, -TunnelName <name>, or set TUNNEL_MODE in .env.' -ForegroundColor DarkCyan
         Wait-BridgeProcess -Process $nodeProc -StderrLogPath $stderrLog
     }
     elseif ($resolvedTunnelMode -eq 'tailscale') {
