@@ -12,6 +12,7 @@ import {
   OAuthTokensSchema,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { loadConfig } from '../src/config.js';
+import { renderConsentPage } from '../src/oauth/consent-views.js';
 import { AgyOAuthProvider, createOAuthProvider } from '../src/oauth/provider.js';
 import { createOAuthRouter, requireMcpAuth } from '../src/oauth/router.js';
 import type { OAuthProviderOptions } from '../src/oauth/types.js';
@@ -1399,6 +1400,152 @@ describe('OAuth 2.1 + PKCE Server', () => {
       // Method guards return 405
       const badMethod = await request(app).get('/oauth/token');
       expect(badMethod.status).toBe(405);
+    });
+  });
+
+  describe('OAuth consent page WCAG 2.2 AA contrast', () => {
+    interface RgbaColor {
+      r: number;
+      g: number;
+      b: number;
+      a: number;
+    }
+
+    function parseCssColor(value: string): RgbaColor {
+      const trimmed = value.trim();
+      const hexMatch = /^#([0-9a-f]{6})$/i.exec(trimmed);
+      if (hexMatch && hexMatch[1]) {
+        const hex = hexMatch[1];
+        return {
+          r: Number.parseInt(hex.slice(0, 2), 16),
+          g: Number.parseInt(hex.slice(2, 4), 16),
+          b: Number.parseInt(hex.slice(4, 6), 16),
+          a: 1,
+        };
+      }
+      const rgbaMatch =
+        /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/i.exec(
+          trimmed
+        );
+      if (rgbaMatch) {
+        return {
+          r: Number.parseFloat(rgbaMatch[1]!),
+          g: Number.parseFloat(rgbaMatch[2]!),
+          b: Number.parseFloat(rgbaMatch[3]!),
+          a: rgbaMatch[4] !== undefined ? Number.parseFloat(rgbaMatch[4]) : 1,
+        };
+      }
+      throw new Error(`Unsupported CSS color format: ${value}`);
+    }
+
+    function compositeOver(fg: RgbaColor, bg: RgbaColor): RgbaColor {
+      const alpha = fg.a;
+      return {
+        r: fg.r * alpha + bg.r * (1 - alpha),
+        g: fg.g * alpha + bg.g * (1 - alpha),
+        b: fg.b * alpha + bg.b * (1 - alpha),
+        a: 1,
+      };
+    }
+
+    function relativeLuminance(color: RgbaColor): number {
+      const toLinear = (channel: number): number => {
+        const srgb = channel / 255;
+        return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * toLinear(color.r) + 0.7152 * toLinear(color.g) + 0.0722 * toLinear(color.b);
+    }
+
+    function contrastRatio(fg: RgbaColor, bg: RgbaColor): number {
+      const effectiveFg = fg.a < 1 ? compositeOver(fg, bg) : fg;
+      const l1 = relativeLuminance(effectiveFg);
+      const l2 = relativeLuminance(bg);
+      const lighter = Math.max(l1, l2);
+      const darker = Math.min(l1, l2);
+      return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    function parseCustomProperties(block: string): Record<string, string> {
+      const tokens: Record<string, string> = {};
+      const regex = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(block)) !== null) {
+        tokens[match[1]!] = match[2]!.trim();
+      }
+      return tokens;
+    }
+
+    it('meets WCAG 2.2 AA 4.5:1 contrast for approve button states and error banner in dark and light themes', () => {
+      const html = renderConsentPage({
+        session: {
+          csrfToken: 'test-csrf-token',
+          clientId: 'client-123',
+          clientName: 'Test Client',
+          redirectUri: 'https://client.example.com/callback',
+          redirectUriExplicit: true,
+          codeChallenge: 'challenge-123',
+          codeChallengeMethod: 'S256',
+          scopes: ['mcp:tools'],
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+        },
+        errorMessage: 'Invalid approval passphrase.',
+      });
+
+      const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(html);
+      expect(styleMatch).not.toBeNull();
+      const css = styleMatch![1]!;
+
+      const lightMediaMatch =
+        /@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[\s\S]*?:root\s*\{([\s\S]*?)\}[\s\S]*?\}/.exec(
+          css
+        );
+      expect(lightMediaMatch).not.toBeNull();
+
+      const cssWithoutLightMedia = css.replace(lightMediaMatch![0], '');
+      const darkRootMatch = /:root\s*\{([\s\S]*?)\}/.exec(cssWithoutLightMedia);
+      expect(darkRootMatch).not.toBeNull();
+
+      const darkTokens = parseCustomProperties(darkRootMatch![1]!);
+      const lightTokens = { ...darkTokens, ...parseCustomProperties(lightMediaMatch![1]!) };
+
+      // Verify .btn-approve consumes --accent-text and .btn-approve:hover updates border-color
+      const approveRule = /\.btn-approve\s*\{([\s\S]*?)\}/.exec(css);
+      expect(approveRule).not.toBeNull();
+      expect(approveRule![1]).toContain('color: var(--accent-text)');
+
+      const approveHoverRule = /\.btn-approve:hover\s*\{([\s\S]*?)\}/.exec(css);
+      expect(approveHoverRule).not.toBeNull();
+      expect(approveHoverRule![1]).toContain('background: var(--accent-hover)');
+      expect(approveHoverRule![1]).toContain('border-color: var(--accent-hover)');
+
+      for (const [themeName, tokens] of [
+        ['dark', darkTokens],
+        ['light', lightTokens],
+      ] as const) {
+        const card = parseCssColor(tokens['--card']!);
+        const accent = parseCssColor(tokens['--accent']!);
+        const accentHover = parseCssColor(tokens['--accent-hover']!);
+        const accentText = parseCssColor(tokens['--accent-text']!);
+        const danger = parseCssColor(tokens['--danger']!);
+        const dangerBgRaw = parseCssColor(tokens['--danger-bg']!);
+        const dangerBgEffective =
+          dangerBgRaw.a < 1 ? compositeOver(dangerBgRaw, card) : dangerBgRaw;
+
+        const approveContrast = contrastRatio(accentText, accent);
+        const approveHoverContrast = contrastRatio(accentText, accentHover);
+        const errorBannerContrast = contrastRatio(danger, dangerBgEffective);
+
+        expect(approveContrast, `${themeName} .btn-approve contrast`).toBeGreaterThanOrEqual(4.5);
+        expect(
+          approveHoverContrast,
+          `${themeName} .btn-approve:hover contrast`
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          errorBannerContrast,
+          `${themeName} .error-banner contrast`
+        ).toBeGreaterThanOrEqual(4.5);
+      }
     });
   });
 });
