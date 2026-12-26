@@ -81,16 +81,20 @@ function getDailyJsonlPath(auditLogDir: string, prefix: string, date = new Date(
   return path.join(auditLogDir, `${prefix}-${yyyy}-${mm}-${dd}.jsonl`);
 }
 
-function sanitizeAuditEntry(entry: AuditLogEntry): AuditLogEntry {
-  const cleaned: AuditLogEntry = {
-    timestamp: entry.timestamp,
-    tool: entry.tool,
-    category: entry.category,
-    ...(entry.action !== undefined ? { action: maskSensitiveString(entry.action) } : {}),
-    ...(entry.target !== undefined ? { target: maskSensitiveString(entry.target) } : {}),
-    ...(entry.confirm !== undefined ? { confirm: entry.confirm } : {}),
-    status: entry.status,
-    durationMs: entry.durationMs,
+interface CommonLogEntryFields {
+  clientId?: string;
+  clientLabel?: string;
+  clientRole?: 'admin' | 'restricted';
+  account?: string;
+  authEmail?: string;
+  sessionId?: string;
+  pid?: number;
+  hwnd?: number;
+  workingDir?: string;
+}
+
+function sanitizeCommonEntryFields(entry: CommonLogEntryFields): CommonLogEntryFields {
+  return {
     ...(entry.clientId !== undefined ? { clientId: maskSensitiveString(entry.clientId) } : {}),
     ...(entry.clientLabel !== undefined
       ? { clientLabel: maskSensitiveString(entry.clientLabel) }
@@ -104,6 +108,20 @@ function sanitizeAuditEntry(entry: AuditLogEntry): AuditLogEntry {
     ...(entry.workingDir !== undefined
       ? { workingDir: maskSensitiveString(entry.workingDir) }
       : {}),
+  };
+}
+
+function sanitizeAuditEntry(entry: AuditLogEntry): AuditLogEntry {
+  const cleaned: AuditLogEntry = {
+    timestamp: entry.timestamp,
+    tool: entry.tool,
+    category: entry.category,
+    ...(entry.action !== undefined ? { action: maskSensitiveString(entry.action) } : {}),
+    ...(entry.target !== undefined ? { target: maskSensitiveString(entry.target) } : {}),
+    ...(entry.confirm !== undefined ? { confirm: entry.confirm } : {}),
+    status: entry.status,
+    durationMs: entry.durationMs,
+    ...sanitizeCommonEntryFields(entry),
   };
   if (entry.summary !== undefined) {
     cleaned.summary = redactSensitive(entry.summary) as Record<string, unknown>;
@@ -125,20 +143,8 @@ function sanitizeExchangeEntry(entry: ExchangeLogEntry): ExchangeLogEntry {
     timestamp: entry.timestamp,
     direction: entry.direction,
     status: entry.status,
-    ...(entry.clientId !== undefined ? { clientId: maskSensitiveString(entry.clientId) } : {}),
-    ...(entry.clientLabel !== undefined
-      ? { clientLabel: maskSensitiveString(entry.clientLabel) }
-      : {}),
-    ...(entry.clientRole !== undefined ? { clientRole: entry.clientRole } : {}),
-    ...(entry.account !== undefined ? { account: maskSensitiveString(entry.account) } : {}),
-    ...(entry.authEmail !== undefined ? { authEmail: maskSensitiveString(entry.authEmail) } : {}),
-    ...(entry.sessionId !== undefined ? { sessionId: maskSensitiveString(entry.sessionId) } : {}),
-    ...(entry.pid !== undefined ? { pid: entry.pid } : {}),
+    ...sanitizeCommonEntryFields(entry),
     ...(entry.childPids !== undefined ? { childPids: entry.childPids } : {}),
-    ...(entry.hwnd !== undefined ? { hwnd: entry.hwnd } : {}),
-    ...(entry.workingDir !== undefined
-      ? { workingDir: maskSensitiveString(entry.workingDir) }
-      : {}),
     ...(entry.tool !== undefined ? { tool: maskSensitiveString(entry.tool) } : {}),
     ...(entry.action !== undefined ? { action: maskSensitiveString(entry.action) } : {}),
     ...(entry.message !== undefined ? { message: maskSensitiveString(entry.message) } : {}),
@@ -151,30 +157,33 @@ function sanitizeExchangeEntry(entry: ExchangeLogEntry): ExchangeLogEntry {
   };
 }
 
-export async function appendAuditEntry(
+async function appendDailyJsonlEntry<T extends { timestamp: string }>(
   auditLogDir: string,
-  entry: Omit<AuditLogEntry, 'timestamp'> & { timestamp?: string }
+  prefix: string,
+  entry: Omit<T, 'timestamp'> & { timestamp?: string },
+  sanitize: (entry: T) => T
 ): Promise<string> {
   const timestamp = entry.timestamp ?? new Date().toISOString();
-  const safeEntry = sanitizeAuditEntry({ ...entry, timestamp });
-  const filePath = getDailyJsonlPath(auditLogDir, 'audit', new Date(timestamp));
+  const safeEntry = sanitize({ ...entry, timestamp } as T);
+  const filePath = getDailyJsonlPath(auditLogDir, prefix, new Date(timestamp));
 
   await fsPromises.mkdir(auditLogDir, { recursive: true });
   await fsPromises.appendFile(filePath, `${JSON.stringify(safeEntry)}\n`, 'utf8');
   return filePath;
 }
 
+export async function appendAuditEntry(
+  auditLogDir: string,
+  entry: Omit<AuditLogEntry, 'timestamp'> & { timestamp?: string }
+): Promise<string> {
+  return appendDailyJsonlEntry(auditLogDir, 'audit', entry, sanitizeAuditEntry);
+}
+
 export async function appendExchangeEntry(
   auditLogDir: string,
   entry: Omit<ExchangeLogEntry, 'timestamp'> & { timestamp?: string }
 ): Promise<string> {
-  const timestamp = entry.timestamp ?? new Date().toISOString();
-  const safeEntry = sanitizeExchangeEntry({ ...entry, timestamp });
-  const filePath = getDailyJsonlPath(auditLogDir, 'exchanges', new Date(timestamp));
-
-  await fsPromises.mkdir(auditLogDir, { recursive: true });
-  await fsPromises.appendFile(filePath, `${JSON.stringify(safeEntry)}\n`, 'utf8');
-  return filePath;
+  return appendDailyJsonlEntry(auditLogDir, 'exchanges', entry, sanitizeExchangeEntry);
 }
 
 export interface LogTailFilter {
