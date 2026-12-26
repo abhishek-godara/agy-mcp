@@ -49,7 +49,6 @@ import {
   MAX_CLI_SESSIONS_LISTED,
   type CliExecFn,
   type CliExecResult,
-  type HelperWindowEntry,
   type ToolExtraContext,
   type TrackedCliSessionRecord,
   type TrackedCliSessionWithRuntime,
@@ -66,6 +65,7 @@ import {
   sendTerminalInputAtomic,
   tryListWindowsAndScreens,
   validatePromptOrKeysForRestrictedCaller,
+  verifyTerminalInputBatch,
 } from './window-delivery.js';
 import { sanitizeAccountName } from './wsl.js';
 
@@ -405,25 +405,11 @@ export async function handlePromptTerminalTool(
     includeScreenshot: args.include_screenshot === true,
   });
 
-  const batchWindow = batchRes.window as HelperWindowEntry | undefined;
+  const batchVerification = verifyTerminalInputBatch(batchRes);
+  const batchWindow = batchVerification.window;
   const resolvedHwnd = batchWindow?.hwnd ?? targetHwnd;
-  const batchSteps = Array.isArray(batchRes.steps)
-    ? (batchRes.steps as Array<Record<string, unknown>>)
-    : [];
-  const failedStep = batchSteps.find((s) => s && s.ok === false);
-  const batchOk =
-    batchRes.allOk !== false &&
-    batchRes.allSucceeded !== false &&
-    batchWindow?.isForeground !== false;
-  const batchError = !batchOk
-    ? String(
-        batchRes.error ??
-          failedStep?.error ??
-          (batchWindow?.isForeground === false
-            ? 'Target terminal window is not in foreground; input was aborted.'
-            : 'Terminal input batch failed.')
-      )
-    : undefined;
+  const batchOk = batchVerification.ok;
+  const batchError = batchVerification.error;
 
   let effortVerified: boolean | undefined;
   if (batchOk && effortCmdMatch && hasEffortLogFile && sessionRecord?.logFile) {
@@ -556,7 +542,7 @@ export async function handlePromptTerminalTool(
     ...(quotaWarning ? { quota_warning: quotaWarning } : {}),
   };
 
-  return buildTerminalToolResult(batchRes, metadata);
+  return buildTerminalToolResult(batchRes, metadata, { isError: !batchOk });
 }
 
 export async function handleCliInfoTool(

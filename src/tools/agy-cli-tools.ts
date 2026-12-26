@@ -6,7 +6,9 @@ import { createGuardedRunner } from '../security/guardrails.js';
 import { createCliLaunchOrFailoverExecutor } from './agy-cli/launch-orchestrator.js';
 import { ensureWindowsTrustedWorkspaces, buildTerminalLauncherScript } from './agy-cli/launcher-script.js';
 import {
+  AGY_MODE_CYCLE_ORDER,
   buildInSessionSwitchInputs,
+  computeModeCycleSteps,
   detectSessionQuotaInLines,
   extractAuthEmailFromLines,
   getAgyCliReferenceData,
@@ -60,7 +62,9 @@ import {
   defaultSpawnTerminal,
   getCliDirs,
   resolveTargetScreen,
+  verifyTerminalInputBatch,
   withTerminalInputLock,
+  type TerminalBatchVerification,
 } from './agy-cli/window-delivery.js';
 import {
   sanitizeAccountName,
@@ -72,10 +76,12 @@ import {
 import { execNativeGuiHelper, type GuiHelperExecFn } from './gui-tools.js';
 
 export {
+  AGY_MODE_CYCLE_ORDER,
   buildInSessionSwitchInputs,
   buildPoolStatusSnapshot,
   buildTerminalLauncherScript,
   computeAutoTileSnapForSlot,
+  computeModeCycleSteps,
   defaultFindTerminalBin,
   detectSessionQuotaInLines,
   ensureWindowsTrustedWorkspaces,
@@ -94,6 +100,7 @@ export {
   selectNextAvailablePoolAccount,
   sessionMatchesAccount,
   translateArgsForWsl,
+  verifyTerminalInputBatch,
   windowsPathToWslPath,
   withPoolStateLock,
   withTerminalInputLock,
@@ -113,6 +120,7 @@ export {
   type PoolAccountStatusItem,
   type ResolvedCallerAccount,
   type ResolvedTerminalLauncher,
+  type TerminalBatchVerification,
   type TerminalSpawnFn,
   type ToolExtraContext,
   type TrackedCliSessionRecord,

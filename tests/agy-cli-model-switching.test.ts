@@ -6,16 +6,24 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, type AgySandboxMode } from '../src/config.js';
 import { JobManager } from '../src/jobs/manager.js';
 import { createAgyMcpServer } from '../src/mcp-server.js';
+import { createGuardedRunner } from '../src/security/guardrails.js';
 import {
+  AGY_MODE_CYCLE_ORDER,
   buildInSessionSwitchInputs,
+  computeModeCycleSteps,
   getAgyCliReferenceData,
   normalizeModelAndEffort,
   registerAgyCliTools,
+  verifyTerminalInputBatch,
   type HelperWindowEntry,
+  type TrackedCliSessionRecord,
 } from '../src/tools/agy-cli-tools.js';
+import { reuseMatchedSessionWindow } from '../src/tools/agy-cli/launch-orchestrator.js';
+import { buildTerminalToolResult } from '../src/tools/agy-cli/window-delivery.js';
+import { buildScreenshotToolResult, jsonResult } from '../src/tools/tool-result.js';
 
 function parseToolJson(result: CallToolResult): Record<string, unknown> {
   const textBlock = result.content.find((c) => c.type === 'text');
@@ -119,14 +127,25 @@ describe('Live In-Window Model & Effort Switching', () => {
     });
     expect(planWithPrompt.pendingInputs).toEqual([{ text: '/plan design refactor' }]);
     expect(planWithPrompt.cycledModeWithHotkey).toBe(false);
+    expect(planWithPrompt.nextMode).toBe('default');
 
     const hotkeyModeCycle = buildInSessionSwitchInputs({
       session: { ...baseSession, mode: 'plan' },
       requestedMode: 'auto',
       addDirs: [],
     });
-    expect(hotkeyModeCycle.pendingInputs).toEqual([{ keys: ['shift', 'tab'] }]);
+    expect(hotkeyModeCycle.pendingInputs).toEqual([
+      { keys: ['shift', 'tab'] },
+      { keys: ['shift', 'tab'] },
+      { keys: ['shift', 'tab'] },
+    ]);
+    expect(hotkeyModeCycle.commandsSent).toEqual([
+      'hotkey:shift+tab',
+      'hotkey:shift+tab',
+      'hotkey:shift+tab',
+    ]);
     expect(hotkeyModeCycle.cycledModeWithHotkey).toBe(true);
+    expect(hotkeyModeCycle.nextMode).toBe('auto');
 
     const diffFamilyWithPrompt = buildInSessionSwitchInputs({
       session: { ...baseSession, model: 'Orchestrator (Neon)' },
@@ -381,5 +400,447 @@ describe('Live In-Window Model & Effort Switching', () => {
     expect(instructions).toContain('NEVER terminate, close, or open a new');
     expect(instructions).toContain('agy_cli_prompt_terminal(text="/effort low")');
     expect(instructions).toContain('rejects `--effort` on effort-suffixed slugs');
+  });
+
+  it('computes exact Shift+Tab press counts across all 12 pairs of the 4-mode cycle and preserves mode on /plan <prompt>', () => {
+    expect(AGY_MODE_CYCLE_ORDER).toEqual(['default', 'accept-edits', 'auto', 'plan']);
+
+    const expectedPairs: Array<[AgySandboxMode, AgySandboxMode, number]> = [
+      ['default', 'accept-edits', 1],
+      ['default', 'auto', 2],
+      ['default', 'plan', 3],
+      ['accept-edits', 'auto', 1],
+      ['accept-edits', 'plan', 2],
+      ['accept-edits', 'default', 3],
+      ['auto', 'plan', 1],
+      ['auto', 'default', 2],
+      ['auto', 'accept-edits', 3],
+      ['plan', 'default', 1],
+      ['plan', 'accept-edits', 2],
+      ['plan', 'auto', 3],
+    ];
+
+    for (const mode of AGY_MODE_CYCLE_ORDER) {
+      expect(computeModeCycleSteps(mode, mode)).toBe(0);
+      const sameModePlan = buildInSessionSwitchInputs({
+        session: { model: undefined, effort: undefined, mode, agyArgs: [] },
+        requestedMode: mode,
+        addDirs: [],
+      });
+      expect(sameModePlan.pendingInputs).toEqual([]);
+      expect(sameModePlan.cycledModeWithHotkey).toBe(false);
+      expect(sameModePlan.nextMode).toBe(mode);
+    }
+
+    for (const [fromMode, toMode, expectedPresses] of expectedPairs) {
+      expect(computeModeCycleSteps(fromMode, toMode)).toBe(expectedPresses);
+      const plan = buildInSessionSwitchInputs({
+        session: { model: undefined, effort: undefined, mode: fromMode, agyArgs: [] },
+        requestedMode: toMode,
+        addDirs: [],
+      });
+      expect(plan.pendingInputs).toEqual(
+        Array.from({ length: expectedPresses }, () => ({ keys: ['shift', 'tab'] }))
+      );
+      expect(plan.commandsSent).toEqual(
+        Array.from({ length: expectedPresses }, () => 'hotkey:shift+tab')
+      );
+      expect(plan.cycledModeWithHotkey).toBe(true);
+      expect(plan.nextMode).toBe(toMode);
+    }
+
+    // Single-turn `/plan <prompt>` keeps persistent session.mode unchanged
+    for (const fromMode of ['default', 'accept-edits', 'auto'] as const) {
+      const plan = buildInSessionSwitchInputs({
+        session: { model: undefined, effort: undefined, mode: fromMode, agyArgs: [] },
+        requestedMode: 'plan',
+        addDirs: [],
+        prompt: 'draft architecture',
+      });
+      expect(plan.pendingInputs).toEqual([{ text: '/plan draft architecture' }]);
+      expect(plan.commandsSent).toEqual(['/plan <prompt>']);
+      expect(plan.cycledModeWithHotkey).toBe(false);
+      expect(plan.nextMode).toBe(fromMode);
+    }
+  });
+
+  it('verifyTerminalInputBatch and result builders propagate isError while preserving metadata and screenshots', () => {
+    expect(verifyTerminalInputBatch({ ok: true, allOk: true, allSucceeded: true, window: { isForeground: true } })).toEqual({
+      ok: true,
+      window: { isForeground: true },
+    });
+
+    expect(verifyTerminalInputBatch({ allOk: false, error: 'batch failed' })).toMatchObject({
+      ok: false,
+      error: 'batch failed',
+    });
+
+    expect(verifyTerminalInputBatch({ allSucceeded: false })).toMatchObject({
+      ok: false,
+      error: 'Terminal input batch failed.',
+    });
+
+    expect(verifyTerminalInputBatch({ window: { hwnd: 42, isForeground: false } })).toMatchObject({
+      ok: false,
+      window: { hwnd: 42, isForeground: false },
+      error: 'Target terminal window is not in foreground; input was aborted.',
+    });
+
+    expect(
+      verifyTerminalInputBatch({
+        steps: [
+          { stepIndex: 0, ok: true },
+          { stepIndex: 1, ok: false, error: 'Paste step timed out' },
+        ],
+      })
+    ).toMatchObject({
+      ok: false,
+      error: 'Paste step timed out',
+      failedStep: { stepIndex: 1, ok: false, error: 'Paste step timed out' },
+    });
+
+    const jsonErr = jsonResult({ sent: false, error: 'boom' }, { isError: true });
+    expect(jsonErr.isError).toBe(true);
+    expect(jsonErr.structuredContent).toEqual({ sent: false, error: 'boom' });
+
+    const jsonOk = jsonResult({ sent: true });
+    expect(jsonOk.isError).toBeUndefined();
+
+    const shotErr = buildScreenshotToolResult(
+      { imageBase64: 'dGVzdA==', mimeType: 'image/jpeg', width: 100, height: 80 },
+      { sent: false, error: 'not focused' },
+      { isError: true }
+    );
+    expect(shotErr.isError).toBe(true);
+    expect(shotErr.content[0]).toMatchObject({ type: 'image', data: 'dGVzdA==', mimeType: 'image/jpeg' });
+    expect(shotErr.structuredContent).toMatchObject({ sent: false, error: 'not focused', width: 100 });
+
+    const termErr = buildTerminalToolResult(
+      { screenshot: { imageBase64: 'dGVzdA==', mimeType: 'image/jpeg' } },
+      { sent: false, error: 'focus lost', window: { isForeground: false } },
+      { isError: true }
+    );
+    expect(termErr.isError).toBe(true);
+    expect(termErr.content[0]).toMatchObject({ type: 'image', data: 'dGVzdA==' });
+    expect(termErr.structuredContent).toMatchObject({
+      sent: false,
+      error: 'focus lost',
+      window: { isForeground: false },
+    });
+  });
+
+  it('agy_cli_prompt_terminal returns isError: true and writes status: error to both audit logs on batch failure', async () => {
+    const cases: Array<{ label: string; batchResponse: Record<string, unknown>; expectedError: string }> = [
+      {
+        label: 'allOk === false',
+        batchResponse: { allOk: false, error: 'Helper reported allOk=false', window: { hwnd: 55101, isForeground: true } },
+        expectedError: 'Helper reported allOk=false',
+      },
+      {
+        label: 'allSucceeded === false',
+        batchResponse: { allSucceeded: false, error: 'Helper reported allSucceeded=false', window: { hwnd: 55101, isForeground: true } },
+        expectedError: 'Helper reported allSucceeded=false',
+      },
+      {
+        label: 'window.isForeground === false',
+        batchResponse: {
+          allSucceeded: true,
+          window: { hwnd: 55101, isForeground: false },
+          screenshot: { imageBase64: 'dGVzdA==', mimeType: 'image/jpeg' },
+        },
+        expectedError: 'not in foreground',
+      },
+      {
+        label: 'step ok === false',
+        batchResponse: {
+          window: { hwnd: 55101, isForeground: true },
+          steps: [{ stepIndex: 0, ok: false, error: 'Clipboard write failed' }],
+        },
+        expectedError: 'Clipboard write failed',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-prompt-err-'));
+      tempRoots.push(rootDir);
+      const dataDir = path.join(rootDir, 'data');
+      const auditLogDir = path.join(rootDir, 'logs');
+      await Promise.all([
+        fsPromises.mkdir(path.join(dataDir, 'cli-sessions'), { recursive: true }),
+        fsPromises.mkdir(auditLogDir, { recursive: true }),
+      ]);
+
+      const sessionId = 'sess-prompt-err';
+      await fsPromises.writeFile(
+        path.join(dataDir, 'cli-sessions', `${sessionId}.json`),
+        JSON.stringify({
+          sessionId,
+          title: 'AGY-CLI-prompt-err',
+          account: 'primary',
+          backend: 'windows',
+          workingDir: path.join(rootDir, 'workspace'),
+          terminalKind: 'wt',
+          processHint: 'WindowsTerminal',
+          agyBin: 'agy.exe',
+          agyArgs: [],
+          mode: 'default',
+          sandbox: false,
+          skipPermissions: false,
+          launcherScript: 'launcher.ps1',
+          logFile: path.join(auditLogDir, 'cli.log'),
+          runtimeFile: path.join(dataDir, 'cli-sessions', `${sessionId}.runtime.json`),
+          hwnd: 55101,
+          createdAt: new Date().toISOString(),
+        }),
+        'utf8'
+      );
+
+      const config = loadConfig({
+        ALLOWED_WORKSPACE_ROOT: rootDir,
+        DATA_DIR: dataDir,
+        AUDIT_LOG_DIR: auditLogDir,
+        AGY_BIN: 'C:\\mock\\agy.exe',
+        AGY_ALLOW_LOCAL_UNAUTHENTICATED: 'true',
+        LOG_LEVEL: 'silent',
+      });
+
+      const server = new McpServer({ name: 'prompt-err-test', version: '1.0.0' });
+      registerAgyCliTools(server, {
+        config,
+        execGuiHelper: async (payload) => {
+          if (payload.action === 'list_windows') {
+            return {
+              ok: true,
+              windows: [
+                {
+                  hwnd: 55101,
+                  processName: 'WindowsTerminal',
+                  title: 'AGY-CLI-prompt-err',
+                  isForeground: true,
+                },
+              ],
+            };
+          }
+          if (payload.action === 'batch') {
+            return testCase.batchResponse;
+          }
+          return { ok: true };
+        },
+      });
+
+      const client = new Client({ name: 'prompt-err-client', version: '1.0.0' });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      closers.push(async () => {
+        await client.close();
+        await server.close();
+      });
+
+      const result = (await client.callTool({
+        name: 'agy_cli_prompt_terminal',
+        arguments: {
+          session_id: sessionId,
+          text: 'hello world',
+          include_screenshot: true,
+        },
+      })) as CallToolResult;
+
+      expect(result.isError, testCase.label).toBe(true);
+      const meta = parseToolJson(result);
+      expect(meta.sent, testCase.label).toBe(false);
+      expect(meta.submitted, testCase.label).toBe(false);
+      expect(String(meta.error ?? ''), testCase.label).toContain(testCase.expectedError);
+
+      if (testCase.batchResponse.screenshot) {
+        expect(result.content.some((c) => c.type === 'image'), testCase.label).toBe(true);
+      }
+
+      const logFiles = await fsPromises.readdir(auditLogDir);
+      const primaryAuditFile = logFiles.find((f) => f.startsWith('audit-') && f.endsWith('.jsonl'));
+      const exchangeAuditFile = logFiles.find((f) => f.startsWith('exchanges-') && f.endsWith('.jsonl'));
+      expect(primaryAuditFile, testCase.label).toBeDefined();
+      expect(exchangeAuditFile, testCase.label).toBeDefined();
+
+      const primaryEntries = (await fsPromises.readFile(path.join(auditLogDir, primaryAuditFile!), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const exchangeEntries = (await fsPromises.readFile(path.join(auditLogDir, exchangeAuditFile!), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+      expect(primaryEntries[primaryEntries.length - 1]?.status, testCase.label).toBe('error');
+      expect(exchangeEntries[exchangeEntries.length - 1]?.status, testCase.label).toBe('error');
+    }
+  });
+
+  it('in-session reuse aborts on the first failed step, keeps saved session unchanged, and logs status: error in both audit logs', async () => {
+    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-reuse-fail-'));
+    tempRoots.push(rootDir);
+    const workspaceDir = path.join(rootDir, 'workspace');
+    const dataDir = path.join(rootDir, 'data');
+    const sessionsDir = path.join(dataDir, 'cli-sessions');
+    const launchersDir = path.join(dataDir, 'cli-launchers');
+    const auditLogDir = path.join(rootDir, 'logs');
+    await Promise.all([
+      fsPromises.mkdir(workspaceDir, { recursive: true }),
+      fsPromises.mkdir(sessionsDir, { recursive: true }),
+      fsPromises.mkdir(launchersDir, { recursive: true }),
+      fsPromises.mkdir(auditLogDir, { recursive: true }),
+    ]);
+
+    const config = loadConfig({
+      ALLOWED_WORKSPACE_ROOT: workspaceDir,
+      DATA_DIR: dataDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      AGY_BIN: 'C:\\mock\\agy.exe',
+      AGY_ALLOW_LOCAL_UNAUTHENTICATED: 'true',
+      LOG_LEVEL: 'silent',
+    });
+
+    const initialUpdatedAt = '2026-01-01T00:00:00.000Z';
+    const initialSession: TrackedCliSessionRecord = {
+      sessionId: 'sess-reuse-fail',
+      title: 'AGY-CLI-reuse-fail',
+      account: 'primary',
+      backend: 'windows',
+      workingDir: workspaceDir,
+      terminalKind: 'wt',
+      processHint: 'WindowsTerminal',
+      agyBin: config.agyBin,
+      agyArgs: [],
+      model: 'gemini-4-hydrogen-low',
+      mode: 'plan',
+      sandbox: false,
+      skipPermissions: false,
+      launcherScript: path.join(launchersDir, 'sess-reuse-fail.ps1'),
+      logFile: path.join(sessionsDir, 'sess-reuse-fail.log'),
+      runtimeFile: path.join(sessionsDir, 'sess-reuse-fail.runtime.json'),
+      hwnd: 88201,
+      createdAt: initialUpdatedAt,
+      updatedAt: initialUpdatedAt,
+    };
+    const sessionFilePath = path.join(sessionsDir, `${initialSession.sessionId}.json`);
+    await fsPromises.writeFile(sessionFilePath, JSON.stringify(initialSession, null, 2), 'utf8');
+
+    const batchCalls: Array<Record<string, unknown>> = [];
+    let persistLeaseCalled = false;
+
+    const guarded = createGuardedRunner(config, 'lifecycle');
+    const result = await guarded(
+      'agy_cli_launch_terminal',
+      {
+        action: 'launch',
+        target: workspaceDir,
+        account: 'primary',
+        workingDir: workspaceDir,
+      },
+      (callerAccess) =>
+        reuseMatchedSessionWindow({
+          deps: {
+            config,
+            sessionsDir,
+            launchersDir,
+            runHelper: async (payload) => {
+              if (payload.action === 'batch') {
+                batchCalls.push(payload);
+                if (batchCalls.length === 2) {
+                  return {
+                    allSucceeded: false,
+                    window: { hwnd: 88201, isForeground: false, title: initialSession.title },
+                    steps: [
+                      {
+                        stepIndex: 0,
+                        type: 'keyboard',
+                        ok: false,
+                        error: 'Window lost foreground focus on 2nd Shift+Tab',
+                      },
+                    ],
+                  };
+                }
+                return {
+                  ok: true,
+                  allSucceeded: true,
+                  window: { hwnd: 88201, isForeground: true, title: initialSession.title },
+                };
+              }
+              return { ok: true };
+            },
+            runTerminalSpawn: () => {
+              throw new Error('should not spawn');
+            },
+            resolveTerminalBin: async () => ({ kind: 'wt', bin: 'wt.exe' }),
+            findChildAgyPids: async () => [4321],
+            killProcessTree: async () => {},
+          },
+          args: {
+            working_dir: workspaceDir,
+            mode: 'auto',
+            prompt: 'run tests now',
+          },
+          callerAccess,
+          profile: { account: 'primary', backend: 'windows' },
+          bindingSource: 'default',
+          matchedSession: { ...initialSession, runtime: { status: 'running', shellPid: 4320 } },
+          matchedWin: { hwnd: 88201, pid: 4320, processName: 'WindowsTerminal', title: initialSession.title, isForeground: true },
+          siblingSessions: [],
+          workingDir: workspaceDir,
+          addDirs: [],
+          mode: 'auto',
+          sandbox: false,
+          skipPermissions: false,
+          restoreFocus: true,
+          isRestrictedCaller: false,
+          isWslBackend: false,
+          pool: {},
+          persistLease: async () => {
+            persistLeaseCalled = true;
+          },
+        })
+    );
+
+    // plan -> auto requires 3 Shift+Tab presses + 1 prompt = 4 steps total,
+    // but step index 1 (2nd call) failed, so the loop must stop after 2 calls.
+    expect(batchCalls).toHaveLength(2);
+    expect(persistLeaseCalled).toBe(false);
+    expect(result.isError).toBe(true);
+
+    const meta = parseToolJson(result);
+    expect(meta.sent).toBe(false);
+    expect(meta.reused).toBe(true);
+    expect(meta.mode).toBe('plan');
+    expect(meta.failed_step_index).toBe(1);
+    expect(meta.completed_steps).toBe(1);
+    expect(meta.total_steps).toBe(4);
+    expect(String(meta.error ?? '')).toContain('Window lost foreground focus');
+    expect((meta.window as Record<string, unknown>)?.isForeground).toBe(false);
+
+    // Saved session record on disk must remain completely unchanged
+    const savedOnDisk = JSON.parse(await fsPromises.readFile(sessionFilePath, 'utf8')) as TrackedCliSessionRecord;
+    expect(savedOnDisk.mode).toBe('plan');
+    expect(savedOnDisk.model).toBe('gemini-4-hydrogen-low');
+    expect(savedOnDisk.updatedAt).toBe(initialUpdatedAt);
+
+    // Both primary and exchange audit logs must record status: 'error'
+    const logFiles = await fsPromises.readdir(auditLogDir);
+    const primaryAuditFile = logFiles.find((f) => f.startsWith('audit-') && f.endsWith('.jsonl'));
+    const exchangeAuditFile = logFiles.find((f) => f.startsWith('exchanges-') && f.endsWith('.jsonl'));
+    expect(primaryAuditFile).toBeDefined();
+    expect(exchangeAuditFile).toBeDefined();
+
+    const primaryEntries = (await fsPromises.readFile(path.join(auditLogDir, primaryAuditFile!), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const exchangeEntries = (await fsPromises.readFile(path.join(auditLogDir, exchangeAuditFile!), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(primaryEntries).toHaveLength(1);
+    expect(primaryEntries[0]?.status).toBe('error');
+    expect(exchangeEntries).toHaveLength(1);
+    expect(exchangeEntries[0]?.status).toBe('error');
   });
 });

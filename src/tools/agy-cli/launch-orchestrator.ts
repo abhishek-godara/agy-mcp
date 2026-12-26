@@ -78,6 +78,8 @@ import {
   tryListWindowsAndScreens,
   validatePromptOrKeysForRestrictedCaller,
   validateWindowTitle,
+  verifyTerminalInputBatch,
+  type TerminalBatchVerification,
 } from './window-delivery.js';
 import {
   assertNotBatchShimBinary,
@@ -459,7 +461,7 @@ async function resolveLaunchAccountSelection(opts: {
   };
 }
 
-async function reuseMatchedSessionWindow(opts: {
+export async function reuseMatchedSessionWindow(opts: {
   deps: LaunchOrchestratorDeps;
   args: LaunchOrFailoverArgs;
   callerAccess: CallerAccessContext;
@@ -564,6 +566,102 @@ async function reuseMatchedSessionWindow(opts: {
       prompt: args.prompt,
     });
 
+    let batchRes: Record<string, unknown> = {};
+    let batchVerification: TerminalBatchVerification | undefined;
+    let failedStepIndex: number | undefined;
+    let failedInputStep: { text?: string; keys?: readonly string[] } | undefined;
+
+    if (plan.pendingInputs.length > 0) {
+      for (let i = 0; i < plan.pendingInputs.length; i++) {
+        const inputStep = plan.pendingInputs[i]!;
+        const isLast = i === plan.pendingInputs.length - 1;
+        batchRes = await sendTerminalInputAtomic({
+          runHelper,
+          targetPayload: { hwnd },
+          ...(inputStep.text ? { text: inputStep.text } : {}),
+          ...(inputStep.keys ? { keys: inputStep.keys } : {}),
+          inputMethod: 'paste',
+          submit: Boolean(inputStep.text),
+          preSubmitDelayMs: 140,
+          delayAfterMs: isLast ? 250 : 350,
+          restoreFocus: isLast ? opts.restoreFocus : false,
+          includeScreenshot: isLast && args.include_screenshot === true,
+        });
+        const verification = verifyTerminalInputBatch(batchRes);
+        batchVerification = verification;
+        if (!verification.ok) {
+          failedStepIndex = i;
+          failedInputStep = inputStep;
+          break;
+        }
+      }
+    }
+
+    if (batchVerification && !batchVerification.ok) {
+      const batchError = batchVerification.error ?? 'Terminal input batch failed.';
+      const failedWindow = batchVerification.window ?? matchedWin;
+      await appendCliExchangeAudit(config, opts.callerAccess, opts.pool, {
+        direction: 'cli_lifecycle',
+        status: 'error',
+        account: profile.account,
+        sessionId: matchedSession.sessionId,
+        ...(shellPid !== undefined ? { pid: shellPid } : {}),
+        hwnd,
+        workingDir: matchedSession.workingDir,
+        tool: args.failover ? 'agy_cli_pool' : 'agy_cli_launch_terminal',
+        action: 'reuse_in_session',
+        ...(args.prompt ? { message: args.prompt } : {}),
+        error: batchError,
+        outcome: `failed:${batchError}`,
+        metadata: {
+          failed_step_index: failedStepIndex,
+          completed_steps: failedStepIndex ?? 0,
+          total_steps: plan.pendingInputs.length,
+          ...(failedInputStep?.text ? { failed_step_text: failedInputStep.text.slice(0, 140) } : {}),
+          ...(failedInputStep?.keys ? { failed_step_keys: failedInputStep.keys } : {}),
+          ...(batchVerification.failedStep ? { batch_failed_step: batchVerification.failedStep } : {}),
+        },
+      });
+
+      const errorMeta: Record<string, unknown> = {
+        launched: false,
+        reused: true,
+        sent: false,
+        error: batchError,
+        switch_strategy: 'in_session',
+        session_id: matchedSession.sessionId,
+        account: profile.account,
+        account_binding_source: opts.bindingSource,
+        backend: matchedSession.backend ?? 'windows',
+        ...(matchedSession.wslDistro ? { wsl_distro: matchedSession.wslDistro } : {}),
+        ...(matchedSession.wslUser ? { wsl_user: matchedSession.wslUser } : {}),
+        title: matchedSession.title,
+        hwnd,
+        window: failedWindow,
+        working_dir: matchedSession.workingDir,
+        mode: matchedSession.mode,
+        ...(matchedSession.model ? { model: matchedSession.model } : {}),
+        ...(matchedSession.effort ? { effort: matchedSession.effort } : {}),
+        failed_step_index: failedStepIndex,
+        completed_steps: failedStepIndex ?? 0,
+        total_steps: plan.pendingInputs.length,
+        ...(failedInputStep
+          ? {
+              failed_step: {
+                ...(failedInputStep.text ? { text_preview: failedInputStep.text.slice(0, 140) } : {}),
+                ...(failedInputStep.keys ? { keys: failedInputStep.keys } : {}),
+              },
+            }
+          : {}),
+        ...(batchVerification.failedStep ? { batch_failed_step: batchVerification.failedStep } : {}),
+        ...(opts.targetScreen ? { monitor_index: opts.targetScreen.index } : {}),
+        ...(typeof batchRes.focusRestored === 'boolean'
+          ? { focus_restored: batchRes.focusRestored }
+          : {}),
+      };
+      return buildTerminalToolResult(batchRes, errorMeta, { isError: true });
+    }
+
     const { model: _prevModel, effort: _prevEffort, ...sessionBase } = matchedSession;
     const updatedSession: TrackedCliSessionRecord = {
       ...sessionBase,
@@ -611,25 +709,7 @@ async function reuseMatchedSessionWindow(opts: {
       outcome: plan.commandsSent.length > 0 ? plan.commandsSent.join('; ') : 'window_focused_or_kept',
     });
 
-    let batchRes: Record<string, unknown> = {};
-    if (plan.pendingInputs.length > 0) {
-      for (let i = 0; i < plan.pendingInputs.length; i++) {
-        const inputStep = plan.pendingInputs[i]!;
-        const isLast = i === plan.pendingInputs.length - 1;
-        batchRes = await sendTerminalInputAtomic({
-          runHelper,
-          targetPayload: { hwnd },
-          ...(inputStep.text ? { text: inputStep.text } : {}),
-          ...(inputStep.keys ? { keys: inputStep.keys } : {}),
-          inputMethod: 'paste',
-          submit: Boolean(inputStep.text),
-          preSubmitDelayMs: 140,
-          delayAfterMs: isLast ? 250 : 350,
-          restoreFocus: isLast ? opts.restoreFocus : false,
-          includeScreenshot: isLast && args.include_screenshot === true,
-        });
-      }
-    } else if (args.include_screenshot === true) {
+    if (plan.pendingInputs.length === 0 && args.include_screenshot === true) {
       return maybeCaptureScreenshotResult(runHelper, hwnd, true, {
         launched: false,
         reused: true,
