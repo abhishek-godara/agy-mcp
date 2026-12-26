@@ -59,9 +59,10 @@ export function renderConsentPage(params: {
       --muted: #94a3b8;
       --border: #334155;
       --accent: #38bdf8;
-      --accent-hover: #0ea5e9;
-      --danger: #f87171;
-      --danger-bg: rgba(248, 113, 113, 0.14);
+      --accent-hover: #7dd3fc;
+      --accent-text: #0f172a;
+      --danger: #fca5a5;
+      --danger-bg: rgba(248, 113, 113, 0.12);
     }
     @media (prefers-color-scheme: light) {
       :root {
@@ -70,8 +71,9 @@ export function renderConsentPage(params: {
         --text: #0f172a;
         --muted: #475569;
         --border: #cbd5e1;
-        --accent: #0284c7;
-        --accent-hover: #0369a1;
+        --accent: #0369a1;
+        --accent-hover: #075985;
+        --accent-text: #ffffff;
         --danger: #b91c1c;
         --danger-bg: #fee2e2;
       }
@@ -155,10 +157,13 @@ export function renderConsentPage(params: {
     }
     .btn-approve {
       background: var(--accent);
-      color: #ffffff;
+      color: var(--accent-text);
       border-color: var(--accent);
     }
-    .btn-approve:hover { background: var(--accent-hover); }
+    .btn-approve:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
     .btn-deny { background: transparent; color: var(--text); }
   </style>
 </head>
