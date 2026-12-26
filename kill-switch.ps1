@@ -16,6 +16,7 @@ if ($Help) {
 AGY Windows Control Kill Switch
 
 Usage:
+  .\kill-switch.ps1 [-Reason "..."]          Pause all remote automation immediately (default)
   .\kill-switch.ps1 -Pause [-Reason "..."]   Pause all remote GUI, CDP, shell, and file mutations immediately
   .\kill-switch.ps1 -Resume                  Resume automation after a local pause
   .\kill-switch.ps1 -Toggle                  Toggle paused/active state
@@ -185,13 +186,16 @@ if ($Resume) {
     Set-KillState -Paused $false -Why 'Resumed by local kill-switch.ps1'
     exit 0
 }
-if ($Toggle -or (-not $Status)) {
-    if ($Toggle) {
-        $st = Get-KillState
-        Set-KillState -Paused (-not $st.Paused) -Why $(if ($st.Paused) { 'Toggled active by user' } else { $Reason })
-        exit 0
-    }
+if ($Toggle) {
+    $st = Get-KillState
+    Set-KillState -Paused (-not $st.Paused) -Why $(if ($st.Paused) { 'Toggled active by user' } else { $Reason })
+    exit 0
+}
+if ($Status) {
+    $cur = Get-KillState
+    $cur | ConvertTo-Json -Depth 3
+    exit 0
 }
 
-$cur = Get-KillState
-$cur | ConvertTo-Json -Depth 3
+Set-KillState -Paused $true -Why $Reason
+exit 0
