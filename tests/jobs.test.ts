@@ -9,7 +9,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig, type AppConfig } from '../src/config.js';
-import { buildAgyArgs, JobManager, JobNotFoundError } from '../src/jobs/manager.js';
+import {
+  assertDirectoryExists,
+  buildAgyArgs,
+  JobManager,
+  JobNotFoundError,
+} from '../src/jobs/manager.js';
 import {
   detectQuotaFromOutput,
   detectQuotaInText,
@@ -653,6 +658,161 @@ describe('JobManager (deterministic mocked spawn)', () => {
     expect(queueManager.getJobStatus(j2.job_id).status).toBe('cancelled');
     // Queued job must NOT have spawned during shutdown
     expect(procs).toHaveLength(1);
+  });
+
+  it('validates directory existence with exact error messages via assertDirectoryExists and startJob', async () => {
+    const ctx = createTempContext();
+    tempRoots.push(ctx.rootDir);
+
+    const missingPath = path.join(ctx.workspaceDir, 'does-not-exist');
+    const filePath = path.join(ctx.workspaceDir, 'not-a-dir.txt');
+    fs.writeFileSync(filePath, 'hello', 'utf8');
+
+    await expect(
+      assertDirectoryExists(ctx.projectDir, 'Working directory', 'working_dir')
+    ).resolves.toBeUndefined();
+    await expect(
+      assertDirectoryExists(missingPath, 'Working directory', 'working_dir')
+    ).rejects.toThrow(`Working directory does not exist: ${missingPath}`);
+    await expect(
+      assertDirectoryExists(filePath, 'Working directory', 'working_dir')
+    ).rejects.toThrow(`working_dir is not a directory: ${filePath}`);
+
+    const manager = new JobManager({
+      config: ctx.config,
+      spawn: () => createFakeProcess(),
+    });
+    managers.push(manager);
+
+    await expect(
+      manager.startJob({ project_path: missingPath, prompt: 'Test missing project' })
+    ).rejects.toThrow(`Project directory does not exist: ${missingPath}`);
+    await expect(
+      manager.startJob({ project_path: filePath, prompt: 'Test file project' })
+    ).rejects.toThrow(`project_path is not a directory: ${filePath}`);
+    await expect(
+      manager.startJob({
+        project_path: ctx.projectDir,
+        prompt: 'Test missing add_dir',
+        add_dirs: [missingPath],
+      })
+    ).rejects.toThrow(`add_dirs directory does not exist: ${missingPath}`);
+    await expect(
+      manager.startJob({
+        project_path: ctx.projectDir,
+        prompt: 'Test file add_dir',
+        add_dirs: [filePath],
+      })
+    ).rejects.toThrow(`add_dirs path is not a directory: ${filePath}`);
+  });
+
+  it('falls back to SIGKILL settlement and drains queue when timed-out or cancelled child never emits close', async () => {
+    const ctx = createTempContext();
+    tempRoots.push(ctx.rootDir);
+
+    const procs: FakeProcess[] = [];
+    const manager = new JobManager({
+      config: ctx.config,
+      maxConcurrentJobs: 1,
+      taskTimeoutMs: 50,
+      spawn: () => {
+        const proc = createFakeProcess();
+        procs.push(proc);
+        return proc;
+      },
+      killProcessTree: async () => {
+        // Intentionally never emit 'close' to exercise SIGKILL fallback settlement
+      },
+    });
+    managers.push(manager);
+
+    const j1 = await manager.startJob({
+      project_path: ctx.projectDir,
+      prompt: 'Hung timeout job',
+    });
+    const j2 = await manager.startJob({
+      project_path: ctx.projectDir,
+      prompt: 'Queued behind timeout job',
+    });
+
+    await waitForCondition(() => manager.getJobStatus(j1.job_id).status === 'failed', 5000);
+    const j1Status = manager.getJobStatus(j1.job_id);
+    expect(j1Status.signal).toBe('SIGKILL');
+    expect(j1Status.error).toContain('timed out');
+
+    // Queue should have drained and launched j2
+    await waitForCondition(() => manager.getJobStatus(j2.job_id).status === 'running', 2000);
+    const cancelled = await manager.cancelJob(j2.job_id);
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.signal).toBe('SIGKILL');
+  }, 10000);
+
+  it('projects identical shared base fields in getJobStatus and listJobs including optional fields', async () => {
+    const ctx = createTempContext();
+    tempRoots.push(ctx.rootDir);
+
+    const procs: FakeProcess[] = [];
+    const manager = new JobManager({
+      config: ctx.config,
+      spawn: () => {
+        const proc = createFakeProcess();
+        procs.push(proc);
+        return proc;
+      },
+    });
+    managers.push(manager);
+
+    const j1 = await manager.startJob({
+      project_path: ctx.projectDir,
+      prompt: 'Quota job with optional model and effort',
+      model: 'gemini-3-pro-high',
+      effort: 'high',
+    });
+    procs[0].stderr.write(
+      'AGY_ERROR: {"short_error":"Too many requests","canonical_status":"RESOURCE_EXHAUSTED","http_code":429}\n'
+    );
+    procs[0].emitClose(3);
+
+    const j2 = await manager.startJob({
+      project_path: ctx.projectDir,
+      prompt: 'Minimal job without optional fields',
+    });
+    procs[1].emitClose(0);
+
+    await waitForCondition(() => manager.getJobStatus(j1.job_id).status === 'quota_exceeded');
+    await waitForCondition(() => manager.getJobStatus(j2.job_id).status === 'completed');
+
+    const listed = manager.listJobs();
+    for (const jobId of [j1.job_id, j2.job_id]) {
+      const status = manager.getJobStatus(jobId);
+      const summary = listed.tasks.find((t) => t.job_id === jobId);
+      expect(summary).toBeDefined();
+      expect(summary).toMatchObject({
+        job_id: status.job_id,
+        status: status.status,
+        project_path: status.project_path,
+        mode: status.mode,
+        sandbox: status.sandbox,
+        created_at: status.created_at,
+        started_at: status.started_at,
+        finished_at: status.finished_at,
+        duration_ms: status.duration_ms,
+        exit_code: status.exit_code,
+      });
+      expect(summary?.model).toBe(status.model);
+      expect(summary?.effort).toBe(status.effort);
+      expect(summary?.quota_message).toBe(status.quota_message);
+    }
+
+    const j1Summary = listed.tasks.find((t) => t.job_id === j1.job_id)!;
+    expect(j1Summary.model).toBe('gemini-3-pro-high');
+    expect(j1Summary.effort).toBe('high');
+    expect(j1Summary.quota_message).toBe(QUOTA_EXCEEDED_MESSAGE);
+
+    const j2Summary = listed.tasks.find((t) => t.job_id === j2.job_id)!;
+    expect('model' in j2Summary).toBe(false);
+    expect('effort' in j2Summary).toBe(false);
+    expect('quota_message' in j2Summary).toBe(false);
   });
 });
 
