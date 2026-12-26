@@ -3,6 +3,7 @@ import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { AppConfig } from './config.js';
 import type { JobManager } from './jobs/manager.js';
 import { runWithToolExtra } from './security/caller-context.js';
+import type { DesktopGateController } from './security/desktop-gate.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAgyCliTools, type AgyCliToolsDeps } from './tools/agy-cli-tools.js';
 import { registerConfigTools } from './tools/config-tools.js';
@@ -21,6 +22,7 @@ export interface CreateAgyMcpServerDeps {
   execGuiHelper?: GuiHelperExecFn;
   execShell?: ShellExecFn;
   cdpClient?: CdpClientApi;
+  desktopGate?: DesktopGateController;
   agyCliDeps?: Partial<Omit<AgyCliToolsDeps, 'config'>>;
 }
 
@@ -88,6 +90,7 @@ export function createAgyMcpServer({
   execGuiHelper,
   execShell,
   cdpClient,
+  desktopGate,
   agyCliDeps,
 }: CreateAgyMcpServerDeps): McpServer {
   const server = new McpServer(
@@ -191,6 +194,7 @@ export function createAgyMcpServer({
     config,
     ...(guiHelperBin ? { helperBin: guiHelperBin } : {}),
     ...(execGuiHelper ? { execGuiHelper } : {}),
+    ...(desktopGate ? { desktopGate } : {}),
     ...(cdpClient ? { cdpClient } : {}),
   });
   registerWindowsTools(server, {
@@ -198,6 +202,7 @@ export function createAgyMcpServer({
     ...(guiHelperBin ? { helperBin: guiHelperBin } : {}),
     ...(execGuiHelper ? { execGuiHelper } : {}),
     ...(execShell ? { execShell } : {}),
+    ...(desktopGate ? { desktopGate } : {}),
   });
 
   return server;

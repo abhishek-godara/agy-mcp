@@ -8,6 +8,11 @@ import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { AuditCategory } from '../security/audit-log.js';
 import { getCurrentToolExtra } from '../security/caller-context.js';
+import {
+  buildErrorFromHelperRecord,
+  getActiveDesktopGateLease,
+  type DesktopGateController,
+} from '../security/desktop-gate.js';
 import { runGuardedTool } from '../security/guardrails.js';
 import { maskSensitiveString } from '../utils/logger.js';
 import { createCdpClient, type CdpClientApi, type GuiRegion } from './cdp-client.js';
@@ -62,6 +67,7 @@ export type GuiHelperExecFn = (payload: Record<string, unknown>) => Promise<Reco
 export interface GuiToolsDeps {
   helperBin?: string;
   execGuiHelper?: GuiHelperExecFn;
+  desktopGate?: DesktopGateController;
   cdpClient?: CdpClientApi;
   config?: Pick<
     AppConfig,
@@ -77,6 +83,11 @@ export interface GuiToolsDeps {
         | 'auditFailClosed'
         | 'cdpAllowHttp'
         | 'geminiHomeDir'
+        | 'desktopGatePolicy'
+        | 'desktopIdleTimeoutMs'
+        | 'desktopConsentCountdownMs'
+        | 'desktopTakeoverDeltaUnits'
+        | 'desktopGateOverlay'
       >
     >;
 }
@@ -180,11 +191,12 @@ export async function execNativeGuiHelper(
 
       const record = parsed as Record<string, unknown>;
       if (record.ok !== true) {
-        const msg =
-          typeof record.error === 'string' && record.error.trim().length > 0
-            ? record.error
-            : stderr || `Native GUI helper failed (exit=${code ?? 'null'})`;
-        reject(new Error(maskSensitiveString(msg)));
+        reject(
+          buildErrorFromHelperRecord(
+            record,
+            stderr || `Native GUI helper failed (exit=${code ?? 'null'})`
+          )
+        );
         return;
       }
 
@@ -443,8 +455,15 @@ function validateAndSerializeBatchSteps(
 }
 
 export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): void {
-  const runHelper: GuiHelperExecFn =
+  const baseRunHelper: GuiHelperExecFn =
     deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
+  const runHelper: GuiHelperExecFn = (payload) => {
+    const leaseExec = getActiveDesktopGateLease()?.exec;
+    if (leaseExec) {
+      return leaseExec(payload);
+    }
+    return baseRunHelper(payload);
+  };
   const cdpClient: CdpClientApi | undefined =
     deps.cdpClient ??
     (deps.config && (deps.config.cdpPort > 0 || deps.config.cdpPorts.length > 0)
@@ -470,6 +489,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
         mutating: opts.mutating ?? true,
         requireAdmin: true,
         extra: getCurrentToolExtra(),
+        desktopGate: deps.desktopGate,
       },
       fn
     );

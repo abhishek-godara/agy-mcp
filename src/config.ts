@@ -20,6 +20,9 @@ export type AgySandboxMode = (typeof AGY_SANDBOX_MODES)[number];
 export const AGY_CLI_BACKENDS = ['windows', 'wsl'] as const;
 export type AgyCliBackend = (typeof AGY_CLI_BACKENDS)[number];
 
+export const DESKTOP_GATE_POLICIES = ['relaxed', 'balanced', 'strict', 'off'] as const;
+export type DesktopGatePolicy = (typeof DESKTOP_GATE_POLICIES)[number];
+
 export interface AgyAccountProfile {
   account: string;
   backend: AgyCliBackend;
@@ -79,6 +82,11 @@ export interface AppConfig {
   agyAdminClientIds: string[];
   agyTaskTimeoutMs: number;
   jobRingBufferLines: number;
+  desktopGatePolicy: DesktopGatePolicy;
+  desktopIdleTimeoutMs: number;
+  desktopConsentCountdownMs: number;
+  desktopTakeoverDeltaUnits: number;
+  desktopGateOverlay: boolean;
   logLevel: LogLevel;
 }
 
@@ -338,6 +346,26 @@ const RawEnvSchema = z.object({
     .min(10, 'JOB_RING_BUFFER_LINES must be at least 10')
     .max(100_000, 'JOB_RING_BUFFER_LINES must not exceed 100000')
     .default(500),
+  AGY_DESKTOP_GATE_POLICY: z.enum(DESKTOP_GATE_POLICIES).default('balanced'),
+  AGY_DESKTOP_IDLE_TIMEOUT_MS: z.coerce
+    .number()
+    .int('AGY_DESKTOP_IDLE_TIMEOUT_MS must be an integer')
+    .min(0, 'AGY_DESKTOP_IDLE_TIMEOUT_MS must be at least 0 ms')
+    .max(300_000, 'AGY_DESKTOP_IDLE_TIMEOUT_MS must not exceed 300000 ms')
+    .default(10_000),
+  AGY_DESKTOP_CONSENT_COUNTDOWN_MS: z.coerce
+    .number()
+    .int('AGY_DESKTOP_CONSENT_COUNTDOWN_MS must be an integer')
+    .min(0, 'AGY_DESKTOP_CONSENT_COUNTDOWN_MS must be at least 0 ms')
+    .max(60_000, 'AGY_DESKTOP_CONSENT_COUNTDOWN_MS must not exceed 60000 ms')
+    .optional(),
+  AGY_DESKTOP_TAKEOVER_DELTA_UNITS: z.coerce
+    .number()
+    .int('AGY_DESKTOP_TAKEOVER_DELTA_UNITS must be an integer')
+    .min(50, 'AGY_DESKTOP_TAKEOVER_DELTA_UNITS must be at least 50')
+    .max(50_000, 'AGY_DESKTOP_TAKEOVER_DELTA_UNITS must not exceed 50000')
+    .default(500),
+  AGY_DESKTOP_GATE_OVERLAY: z.string().optional(),
   LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
 });
 
@@ -354,6 +382,9 @@ function preprocessEnv(env: Record<string, string | undefined>): Record<string, 
   }
   if (typeof cleaned.AGY_DEFAULT_SANDBOX_MODE === 'string') {
     cleaned.AGY_DEFAULT_SANDBOX_MODE = cleaned.AGY_DEFAULT_SANDBOX_MODE.toLowerCase();
+  }
+  if (typeof cleaned.AGY_DESKTOP_GATE_POLICY === 'string') {
+    cleaned.AGY_DESKTOP_GATE_POLICY = cleaned.AGY_DESKTOP_GATE_POLICY.toLowerCase();
   }
   return cleaned;
 }
@@ -927,6 +958,21 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const agyAdminClientIds = raw.AGY_ADMIN_CLIENT_IDS
     ? Array.from(new Set(splitDelimitedList(raw.AGY_ADMIN_CLIENT_IDS)))
     : [];
+  const desktopGatePolicy = raw.AGY_DESKTOP_GATE_POLICY;
+  const desktopIdleTimeoutMs = raw.AGY_DESKTOP_IDLE_TIMEOUT_MS;
+  const desktopConsentCountdownMs =
+    raw.AGY_DESKTOP_CONSENT_COUNTDOWN_MS ??
+    (desktopGatePolicy === 'strict'
+      ? 10_000
+      : desktopGatePolicy === 'balanced'
+        ? 3_000
+        : 0);
+  const desktopTakeoverDeltaUnits = raw.AGY_DESKTOP_TAKEOVER_DELTA_UNITS;
+  const desktopGateOverlay = parseBooleanEnv(
+    raw.AGY_DESKTOP_GATE_OVERLAY,
+    true,
+    'AGY_DESKTOP_GATE_OVERLAY'
+  );
 
   return {
     port: raw.PORT,
@@ -972,6 +1018,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     agyAdminClientIds,
     agyTaskTimeoutMs: raw.AGY_TASK_TIMEOUT_MS,
     jobRingBufferLines: raw.JOB_RING_BUFFER_LINES,
+    desktopGatePolicy,
+    desktopIdleTimeoutMs,
+    desktopConsentCountdownMs,
+    desktopTakeoverDeltaUnits,
+    desktopGateOverlay,
     logLevel: raw.LOG_LEVEL,
   };
 }
