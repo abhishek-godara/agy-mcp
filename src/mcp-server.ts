@@ -3,6 +3,7 @@ import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { AppConfig } from './config.js';
 import type { JobManager } from './jobs/manager.js';
 import { runWithToolExtra } from './security/caller-context.js';
+import { resolveAndValidateToolAnnotations, type ToolAnnotations } from './security/guardrails.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAgyCliTools, type AgyCliToolsDeps } from './tools/agy-cli-tools.js';
 import { registerConfigTools } from './tools/config-tools.js';
@@ -11,6 +12,8 @@ import { registerGuiTools, type GuiHelperExecFn } from './tools/gui-tools.js';
 import type { CdpClientApi } from './tools/cdp-client.js';
 import { registerHealthTools } from './tools/health-tools.js';
 import { registerProjectTools } from './tools/project-tools.js';
+import { normalizeToolInput } from './tools/schema-primitives.js';
+import { errorResult } from './tools/tool-result.js';
 import { registerWindowsTools, type ShellExecFn } from './tools/windows-tools.js';
 
 export interface CreateAgyMcpServerDeps {
@@ -151,25 +154,40 @@ export function createAgyMcpServer({
   }) as typeof server.server.setRequestHandler;
 
   // Bind every tool invocation's `extra` request metadata (including OAuth `authInfo.clientId`)
-  // into AsyncLocalStorage so guardrails, ACL checks, and audit logs always identify the caller.
+  // into AsyncLocalStorage so guardrails, ACL checks, and audit logs always identify the caller,
+  // derive/validate complete MCP annotations from centralized guardrail metadata, and normalize
+  // canonical/alias input parameters before invoking tool handlers.
   const origRegisterTool = server.registerTool.bind(server) as (
     name: string,
-    def: { inputSchema?: unknown },
+    def: { inputSchema?: unknown; annotations?: Partial<Record<keyof ToolAnnotations, unknown>> },
     cb: (...args: unknown[]) => unknown
   ) => unknown;
   server.registerTool = ((
     name: string,
-    def: { inputSchema?: unknown },
+    def: { inputSchema?: unknown; annotations?: Partial<Record<keyof ToolAnnotations, unknown>> },
     cb: (...args: unknown[]) => unknown
   ) => {
+    const resolvedAnnotations = resolveAndValidateToolAnnotations(name, def?.annotations);
+    const enrichedDef = {
+      ...def,
+      annotations: resolvedAnnotations,
+    };
     const hasSchema = Boolean(
       def && typeof def === 'object' && 'inputSchema' in def && def.inputSchema !== undefined
     );
     const wrapped = (...callArgs: unknown[]) => {
       const extra = hasSchema ? callArgs[1] : callArgs[0];
+      if (hasSchema) {
+        try {
+          const normalized = normalizeToolInput(name, callArgs[0]);
+          return runWithToolExtra(extra, () => cb(normalized, ...callArgs.slice(1)));
+        } catch (err) {
+          return errorResult(err);
+        }
+      }
       return runWithToolExtra(extra, () => cb(...callArgs));
     };
-    return origRegisterTool(name, def, wrapped);
+    return origRegisterTool(name, enrichedDef, wrapped);
   }) as typeof server.registerTool;
 
   registerHealthTools(server, {

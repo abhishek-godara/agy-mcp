@@ -10,7 +10,9 @@ import type { AuditCategory } from '../security/audit-log.js';
 import { getCurrentToolExtra } from '../security/caller-context.js';
 import { runGuardedTool } from '../security/guardrails.js';
 import { maskSensitiveString } from '../utils/logger.js';
+import { assertToolActionContract, formatActionRequirementsHint } from './action-contracts.js';
 import { createCdpClient, type CdpClientApi, type GuiRegion } from './cdp-client.js';
+import { msDurationField } from './schema-primitives.js';
 import {
   buildScreenshotToolResult,
   cleanHelperRecord,
@@ -594,14 +596,16 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           .optional()
           .default(false)
           .describe('Bring target window to the foreground before capturing'),
-        delay_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(15000)
-          .optional()
-          .default(0)
-          .describe('Optional delay in milliseconds before taking the screenshot (0-15000)'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Optional delay in milliseconds before taking the screenshot (0-15000, default 0)',
+        }),
+        delay_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Backward-compatible alias for wait_ms (0-15000, default 0)',
+        }),
         max_width: z
           .number()
           .int()
@@ -644,6 +648,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
       title_contains,
       desktop,
       focus_first,
+      wait_ms,
       delay_ms,
       max_width,
       format,
@@ -663,7 +668,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
             action: 'screenshot',
             ...buildWindowTargetPayload({ hwnd, process_name, title_contains, desktop }),
             focusFirst: focus_first ?? false,
-            delayMs: delay_ms ?? 0,
+            delayMs: wait_ms ?? delay_ms ?? 0,
             maxWidth: max_width ?? 1440,
             format: format ?? 'jpeg',
             quality: quality ?? 80,
@@ -1035,14 +1040,16 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           .max(6)
           .optional()
           .describe('Key or hotkey combination, e.g. ["enter"] or ["ctrl","l"]'),
-        delay_after_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(10000)
-          .optional()
-          .default(120)
-          .describe('Wait duration after keystroke in milliseconds (default 120)'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Wait duration after keystroke in milliseconds (default 120)',
+        }),
+        delay_after_ms: msDurationField({
+          min: 0,
+          max: 10000,
+          description: 'Backward-compatible alias for wait_ms (default 120)',
+        }),
         include_screenshot: z
           .boolean()
           .optional()
@@ -1053,7 +1060,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           .describe('Required true for desktop=true or high-impact system hotkeys (Win+*, Alt+F4, Ctrl+Alt+Del, Ctrl+Shift+Esc)'),
       },
     },
-    async ({ hwnd, process_name, title_contains, desktop, action, text, keys, delay_after_ms, include_screenshot, confirm }) =>
+    async ({ hwnd, process_name, title_contains, desktop, action, text, keys, wait_ms, delay_after_ms, include_screenshot, confirm }) =>
       executeGuarded(
         'agy_gui_keyboard',
         {
@@ -1079,7 +1086,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
             ...buildWindowTargetPayload({ hwnd, process_name, title_contains, desktop }),
             ...(text !== undefined ? { text } : {}),
             ...(keys !== undefined ? { keys } : {}),
-            delayAfterMs: delay_after_ms ?? 120,
+            delayAfterMs: wait_ms ?? delay_after_ms ?? 120,
             ...(include_screenshot === true ? { includeScreenshot: true } : {}),
           });
           return formatActionOrScreenshotResult(res);
@@ -1228,14 +1235,16 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
       inputSchema: {
         ...WindowTargetFields,
         desktop: z.boolean().optional().default(false),
-        delay_ms: z
-          .number()
-          .int()
-          .min(0)
-          .max(15000)
-          .optional()
-          .default(2000)
-          .describe('Wait duration in milliseconds before capturing (default 2000, max 15000)'),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Wait duration in milliseconds before capturing (default 2000, max 15000)',
+        }),
+        delay_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Backward-compatible alias for wait_ms (default 2000, max 15000)',
+        }),
         include_ui_summary: z
           .boolean()
           .optional()
@@ -1267,6 +1276,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
       process_name,
       title_contains,
       desktop,
+      wait_ms,
       delay_ms,
       include_ui_summary,
       search,
@@ -1287,7 +1297,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
             action: 'screenshot',
             ...buildWindowTargetPayload({ hwnd, process_name, title_contains, desktop }),
             focusFirst: focus_first ?? false,
-            delayMs: delay_ms ?? 2000,
+            delayMs: wait_ms ?? delay_ms ?? 2000,
             maxWidth: max_width ?? 1440,
             format: 'jpeg',
             quality: 80,
@@ -1322,7 +1332,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
     {
       title: 'Compound Find (Scroll Locally) and Act on UI Control',
       description:
-        'Replaces multi-turn scroll + inspect + click loops in one call for any Windows app. Finds a UI element by name/id/type (via CDP DOM or local UIA ScrollIntoView + wheel scrolling) and acts on it.',
+        `Replaces multi-turn scroll + inspect + click loops in one call for any Windows app. Finds a UI element by name/id/type (via CDP DOM or local UIA ScrollIntoView + wheel scrolling) and acts on it. ${formatActionRequirementsHint('agy_gui_find_and_act')}`,
       inputSchema: {
         ...WindowTargetFields,
         name: z.string().optional().describe('Control Name or text to find'),
@@ -1370,8 +1380,26 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
         coord_space: z.enum(['window', 'screen']).optional().default('window'),
         image_width: z.number().int().min(1).max(10000).optional(),
         image_height: z.number().int().min(1).max(10000).optional(),
-        wait_timeout_ms: z.number().int().min(0).max(15000).optional().default(1500),
-        wait_after_ms: z.number().int().min(0).max(15000).optional().default(200),
+        timeout_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Wait timeout in milliseconds while locating the target element (default 1500)',
+        }),
+        wait_timeout_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Backward-compatible alias for timeout_ms (default 1500)',
+        }),
+        wait_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Settle delay in milliseconds after executing the action (default 200)',
+        }),
+        wait_after_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Backward-compatible alias for wait_ms (default 200)',
+        }),
         include_screenshot: z.boolean().optional().default(false),
         max_width: z.number().int().min(320).max(4096).optional().default(1440),
         backend: BackendField,
@@ -1385,15 +1413,8 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           target: args.name ?? args.selector ?? args.automation_id ?? describeTargetLabel(args),
         },
         async () => {
-          if (!args.name && !args.automation_id && !args.control_type && !args.selector) {
-            throw new Error(
-              'Provide at least one of name, automation_id, control_type, or selector'
-            );
-          }
+          assertToolActionContract('agy_gui_find_and_act', args as Record<string, unknown>);
           const chosenAction = args.action ?? 'click';
-          if (chosenAction === 'set_value' && args.text === undefined) {
-            throw new Error('text is required when action is "set_value"');
-          }
 
           const chosenBackend = args.backend ?? 'auto';
           const wantScreenshot = args.include_screenshot ?? false;
@@ -1472,8 +1493,8 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
             coordSpace: args.coord_space ?? 'window',
             ...(args.image_width !== undefined ? { imageWidth: args.image_width } : {}),
             ...(args.image_height !== undefined ? { imageHeight: args.image_height } : {}),
-            waitTimeoutMs: args.wait_timeout_ms ?? 1500,
-            waitAfterMs: args.wait_after_ms ?? 200,
+            waitTimeoutMs: args.timeout_ms ?? args.wait_timeout_ms ?? 1500,
+            waitAfterMs: args.wait_ms ?? args.wait_after_ms ?? 200,
             includeScreenshot: wantScreenshot,
             maxWidth: args.max_width ?? 1440,
             compact: true,
@@ -1488,7 +1509,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
     {
       title: 'One-Shot Open Target Item/URL and Submit Prompt',
       description:
-        'Replaces 5-7 turn navigation loops with a single call: jumps to url via <10ms CDP OR searches/scrolls locally for target_name in Antigravity or another app, opens it, waits locally for input readiness, and submits prompt. Screenshots are opt-in (default false).',
+        `Replaces 5-7 turn navigation loops with a single call: jumps to url via <10ms CDP OR searches/scrolls locally for target_name in Antigravity or another app, opens it, waits locally for input readiness, and submits prompt. Screenshots are opt-in (default false). ${formatActionRequirementsHint('agy_gui_open_and_prompt')}`,
       inputSchema: {
         ...WindowTargetFields,
         target_name: z
@@ -1521,7 +1542,16 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
         image_width: z.number().int().min(1).max(10000).optional(),
         image_height: z.number().int().min(1).max(10000).optional(),
         settle_ms: z.number().int().min(0).max(10000).optional().default(300),
-        chat_ready_timeout_ms: z.number().int().min(0).max(15000).optional().default(3000),
+        timeout_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Timeout in milliseconds while waiting for chat input readiness (default 3000)',
+        }),
+        chat_ready_timeout_ms: msDurationField({
+          min: 0,
+          max: 15000,
+          description: 'Backward-compatible alias for timeout_ms (default 3000)',
+        }),
         prompt: z.string().min(1).describe('Prompt to enter after opening the target'),
         submit: z.boolean().optional().default(true),
         clear_existing: z.boolean().optional().default(false),
@@ -1546,11 +1576,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           confirm: args.confirm,
         },
         async () => {
-          if (!args.url && !args.target_name && !args.target_automation_id && !args.selector) {
-            throw new Error(
-              'Provide target_name (or url / target_automation_id / selector) to open before sending prompt'
-            );
-          }
+          assertToolActionContract('agy_gui_open_and_prompt', args as Record<string, unknown>);
           if (args.url && isExternalNavigationUrl(args.url) && args.confirm !== true) {
             throw new Error(
               `Navigating to external URL "${args.url}" via agy_gui_open_and_prompt requires confirm: true.`
@@ -1577,7 +1603,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
                 exactMatch: args.exact_match ?? false,
                 titleContains: args.title_contains ?? args.process_name,
                 settleMs: args.settle_ms ?? 250,
-                chatReadyTimeoutMs: args.chat_ready_timeout_ms ?? 3000,
+                chatReadyTimeoutMs: args.timeout_ms ?? args.chat_ready_timeout_ms ?? 3000,
                 prompt: args.prompt,
                 submit: args.submit ?? true,
                 clearExisting: args.clear_existing ?? false,
@@ -1628,7 +1654,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
             ...(args.image_width !== undefined ? { imageWidth: args.image_width } : {}),
             ...(args.image_height !== undefined ? { imageHeight: args.image_height } : {}),
             settleMs: args.settle_ms ?? 350,
-            chatReadyTimeoutMs: args.chat_ready_timeout_ms ?? 3000,
+            chatReadyTimeoutMs: args.timeout_ms ?? args.chat_ready_timeout_ms ?? 3000,
             prompt: args.prompt,
             submit: args.submit ?? true,
             clearExisting: args.clear_existing ?? false,
@@ -1731,7 +1757,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
     {
       title: 'Direct Chromium/Electron DOM Control via CDP (Multi-App)',
       description:
-        'Sub-10ms Chrome DevTools Protocol (CDP) control across any local Chromium/Electron app running with remote debugging (Antigravity, Chrome, Edge, Brave, VS Code). Supports multi-port scanning, direct URL navigation, compact DOM inspection, reading text/chat, and clicking/submitting in DOM.',
+        `Sub-10ms Chrome DevTools Protocol (CDP) control across any local Chromium/Electron app running with remote debugging (Antigravity, Chrome, Edge, Brave, VS Code). Supports multi-port scanning, direct URL navigation, compact DOM inspection, reading text/chat, and clicking/submitting in DOM. ${formatActionRequirementsHint('agy_gui_cdp')}`,
       inputSchema: {
         action: z
           .enum([
@@ -1798,6 +1824,7 @@ export function registerGuiTools(server: McpServer, deps: GuiToolsDeps = {}): vo
           mutating: !readOnlyActions.has(args.action),
         },
         async () => {
+          assertToolActionContract('agy_gui_cdp', args as Record<string, unknown>);
           const activeCdp =
             cdpClient ??
             createCdpClient({

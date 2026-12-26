@@ -15,6 +15,7 @@ import {
   resolveExistingProjectDir,
   type WorkspaceToolDeps,
 } from './project-tools.js';
+import { maxOutputCharsAliasFields, workingDirAliasFields } from './schema-primitives.js';
 import { jsonResult } from './tool-result.js';
 
 const execFileAsync = promisify(execFile);
@@ -348,6 +349,20 @@ export function registerGitTools(
     fn: (caller: CallerAccessContext) => Promise<ReturnType<typeof jsonResult>>
   ) => runGitGuarded(tool, { ...opts, extra }, fn);
 
+  const resolveProjectPathArg = (
+    toolName: string,
+    workingDir?: string,
+    projectPath?: string
+  ): string => {
+    const resolved = workingDir ?? projectPath;
+    if (!resolved) {
+      throw new Error(
+        `Invalid arguments for "${toolName}": missing required parameter "working_dir" (accepted aliases: project_path).`
+      );
+    }
+    return resolved;
+  };
+
   server.registerTool(
     'git_status',
     {
@@ -355,13 +370,16 @@ export function registerGitTools(
       description:
         'Return concise git branch tracking info and porcelain working tree status for a project inside allowedWorkspaceRoot.',
       inputSchema: {
-        project_path: z.string().min(1).describe('Project directory path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Project directory path inside allowedWorkspaceRoot',
+        }),
       },
     },
-    async ({ project_path }, extra) =>
-      guardedGit('git_status', { action: 'status', target: project_path, mutating: false }, extra, async (caller) => {
+    async ({ working_dir, project_path }, extra) => {
+      const targetDir = resolveProjectPathArg('git_status', working_dir, project_path);
+      return guardedGit('git_status', { action: 'status', target: targetDir, mutating: false }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
@@ -372,7 +390,8 @@ export function registerGitTools(
           projectPath,
           ...parsed,
         });
-      })
+      });
+    }
   );
 
   server.registerTool(
@@ -380,31 +399,32 @@ export function registerGitTools(
     {
       title: 'Git Diff',
       description:
-        'Return working-tree or staged git diff for a project inside allowedWorkspaceRoot, safely truncated to max_chars.',
+        'Return working-tree or staged git diff for a project inside allowedWorkspaceRoot, safely truncated to max_output_chars (alias: max_chars).',
       inputSchema: {
-        project_path: z.string().min(1).describe('Project directory path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Project directory path inside allowedWorkspaceRoot',
+        }),
         staged: z.boolean().optional().default(false).describe('Show staged (--cached) diff'),
-        max_chars: z
-          .number()
-          .int()
-          .min(100)
-          .max(MAX_DIFF_MAX_CHARS)
-          .optional()
-          .default(DEFAULT_DIFF_MAX_CHARS)
-          .describe('Maximum characters of diff output to return (default 16000)'),
+        ...maxOutputCharsAliasFields({
+          min: 100,
+          max: MAX_DIFF_MAX_CHARS,
+          defaultValue: DEFAULT_DIFF_MAX_CHARS,
+          description: 'Maximum characters of diff output to return (default 16000)',
+        }),
       },
     },
-    async ({ project_path, staged, max_chars }, extra) =>
-      guardedGit('git_diff', { action: 'diff', target: project_path, mutating: false }, extra, async (caller) => {
+    async ({ working_dir, project_path, staged, max_output_chars, max_chars }, extra) => {
+      const targetDir = resolveProjectPathArg('git_diff', working_dir, project_path);
+      return guardedGit('git_diff', { action: 'diff', target: targetDir, mutating: false }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
         );
         const args = staged ? ['diff', '--staged', '--'] : ['diff', '--'];
         const { stdout } = await runGit(args, projectPath);
-        const limit = max_chars ?? DEFAULT_DIFF_MAX_CHARS;
+        const limit = max_output_chars ?? max_chars ?? DEFAULT_DIFF_MAX_CHARS;
         const truncated = stdout.length > limit;
         const diff = truncated
           ? `${stdout.slice(0, limit)}\n... [truncated ${stdout.length - limit} chars]`
@@ -418,7 +438,8 @@ export function registerGitTools(
           truncated,
           diff,
         });
-      })
+      });
+    }
   );
 
   server.registerTool(
@@ -428,7 +449,9 @@ export function registerGitTools(
       description:
         'Switch to an existing branch or create and checkout a new branch inside a project under allowedWorkspaceRoot.',
       inputSchema: {
-        project_path: z.string().min(1).describe('Project directory path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Project directory path inside allowedWorkspaceRoot',
+        }),
         branch: z.string().min(1).describe('Target branch name'),
         create_new: z
           .boolean()
@@ -437,10 +460,11 @@ export function registerGitTools(
           .describe('Create the branch with git checkout -b'),
       },
     },
-    async ({ project_path, branch, create_new }, extra) =>
-      guardedGit('git_checkout', { action: 'checkout', target: project_path }, extra, async (caller) => {
+    async ({ working_dir, project_path, branch, create_new }, extra) => {
+      const targetDir = resolveProjectPathArg('git_checkout', working_dir, project_path);
+      return guardedGit('git_checkout', { action: 'checkout', target: targetDir }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
@@ -458,7 +482,8 @@ export function registerGitTools(
           created: Boolean(create_new),
           output,
         });
-      })
+      });
+    }
   );
 
   server.registerTool(
@@ -466,9 +491,11 @@ export function registerGitTools(
     {
       title: 'Create Git Worktree',
       description:
-        'Create a new Git worktree for a project, validating both project_path and worktree_path inside allowedWorkspaceRoot.',
+        'Create a new Git worktree for a project, validating both working_dir/project_path and worktree_path inside allowedWorkspaceRoot.',
       inputSchema: {
-        project_path: z.string().min(1).describe('Main repository path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Main repository path inside allowedWorkspaceRoot',
+        }),
         branch: z.string().min(1).describe('Branch name to checkout or create in the worktree'),
         worktree_path: z
           .string()
@@ -481,10 +508,11 @@ export function registerGitTools(
           .describe('Create a new branch (-b) for this worktree'),
       },
     },
-    async ({ project_path, branch, worktree_path, create_branch }, extra) =>
-      guardedGit('create_worktree', { action: 'create_worktree', target: project_path }, extra, async (caller) => {
+    async ({ working_dir, project_path, branch, worktree_path, create_branch }, extra) => {
+      const targetDir = resolveProjectPathArg('create_worktree', working_dir, project_path);
+      return guardedGit('create_worktree', { action: 'create_worktree', target: targetDir }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
@@ -522,7 +550,8 @@ export function registerGitTools(
           createdBranch: Boolean(create_branch),
           output,
         });
-      })
+      });
+    }
   );
 
   server.registerTool(
@@ -532,13 +561,16 @@ export function registerGitTools(
       description:
         'List all Git worktrees for a project inside allowedWorkspaceRoot using git worktree list --porcelain.',
       inputSchema: {
-        project_path: z.string().min(1).describe('Project directory path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Project directory path inside allowedWorkspaceRoot',
+        }),
       },
     },
-    async ({ project_path }, extra) =>
-      guardedGit('list_worktrees', { action: 'list_worktrees', target: project_path, mutating: false }, extra, async (caller) => {
+    async ({ working_dir, project_path }, extra) => {
+      const targetDir = resolveProjectPathArg('list_worktrees', working_dir, project_path);
+      return guardedGit('list_worktrees', { action: 'list_worktrees', target: targetDir, mutating: false }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
@@ -551,7 +583,8 @@ export function registerGitTools(
           count: worktrees.length,
           worktrees,
         });
-      })
+      });
+    }
   );
 
   server.registerTool(
@@ -559,9 +592,11 @@ export function registerGitTools(
     {
       title: 'Remove Git Worktree',
       description:
-        'Remove a Git worktree after validating both project_path and worktree_path inside allowedWorkspaceRoot.',
+        'Remove a Git worktree after validating both working_dir/project_path and worktree_path inside allowedWorkspaceRoot.',
       inputSchema: {
-        project_path: z.string().min(1).describe('Main repository path inside allowedWorkspaceRoot'),
+        ...workingDirAliasFields({
+          description: 'Main repository path inside allowedWorkspaceRoot',
+        }),
         worktree_path: z
           .string()
           .min(1)
@@ -573,10 +608,11 @@ export function registerGitTools(
           .describe('Force removal even if worktree has uncommitted changes'),
       },
     },
-    async ({ project_path, worktree_path, force }, extra) =>
-      guardedGit('remove_worktree', { action: 'remove_worktree', target: project_path }, extra, async (caller) => {
+    async ({ working_dir, project_path, worktree_path, force }, extra) => {
+      const targetDir = resolveProjectPathArg('remove_worktree', working_dir, project_path);
+      return guardedGit('remove_worktree', { action: 'remove_worktree', target: targetDir }, extra, async (caller) => {
         const projectPath = await resolveExistingProjectDir(
-          project_path,
+          targetDir,
           config.allowedWorkspaceRoot,
           caller,
           config
@@ -606,6 +642,7 @@ export function registerGitTools(
           force: Boolean(force),
           output,
         });
-      })
+      });
+    }
   );
 }

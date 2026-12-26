@@ -685,3 +685,13 @@ export function createGuardedRunner(
   return (tool, opts, fn) =>
     runGuardedTool(config, { category: defaultCategory, ...opts, tool }, fn);
 }
+
+export {
+  TOOL_SAFETY_METADATA,
+  deriveToolAnnotations,
+  getToolAnnotations,
+  getToolSafetyMetadata,
+  resolveAndValidateToolAnnotations,
+  type ToolAnnotations,
+  type ToolSafetyMetadata,
+} from './tool-metadata.js';
