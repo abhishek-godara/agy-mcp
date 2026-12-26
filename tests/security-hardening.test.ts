@@ -11,6 +11,7 @@ import { resolvePublicBaseUrl } from '../src/oauth/router.js';
 import {
   loadAccessPolicy,
   resolveCallerAccess,
+  saveAccessPolicy,
   upsertClientAccessRule,
 } from '../src/security/access-policy.js';
 import {
@@ -19,7 +20,7 @@ import {
   inspectShellCommand,
 } from '../src/security/guardrails.js';
 import { JobManager } from '../src/jobs/manager.js';
-import { registerConfigTools } from '../src/tools/config-tools.js';
+import { readPlainJsonObject, registerConfigTools } from '../src/tools/config-tools.js';
 import { registerHealthTools } from '../src/tools/health-tools.js';
 import { registerWindowsTools } from '../src/tools/windows-tools.js';
 import { registerGuiTools } from '../src/tools/gui-tools.js';
@@ -30,7 +31,14 @@ import {
 } from '../src/tools/agy-cli-tools.js';
 import { runWithToolExtra } from '../src/security/caller-context.js';
 import { createCdpClient, validateSafeCdpUrl } from '../src/tools/cdp-client.js';
-import { backupFile, restrictPathToCurrentUser } from '../src/utils/fs-safe.js';
+import {
+  backupFile,
+  quarantineCorruptFile,
+  readJsonFile,
+  readJsonFileOrDefault,
+  restrictPathToCurrentUser,
+} from '../src/utils/fs-safe.js';
+import { loadAccountBindings, loadAccountPool } from '../src/tools/agy-cli/pool-state.js';
 import { maskSensitiveString } from '../src/utils/logger.js';
 
 interface RegisteredToolEntry {
@@ -1190,5 +1198,169 @@ describe('Phase 2 Security Hardening Regressions', () => {
     );
     expect(keyRes.isError).toBe(true);
     expect(parseToolText(keyRes)).toMatch(/confirm:\s*true|confirm=true/i);
+  });
+});
+
+describe('Fail-safe JSON state recovery', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeTempDir(prefix: string): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('retries transient truncated JSON reads in readJsonFile and succeeds once write completes', async () => {
+    const dir = makeTempDir('agy-json-retry-');
+    const filePath = path.join(dir, 'state.json');
+    fs.writeFileSync(filePath, '{"status":', 'utf8');
+
+    setTimeout(() => {
+      fs.writeFileSync(filePath, '{"status":"ready"}', 'utf8');
+    }, 30);
+
+    const parsed = await readJsonFile<{ status: string }>(filePath, {
+      retryPartialReads: { maxAttempts: 10, initialDelayMs: 10, maxDelayMs: 40, maxWaitMs: 500 },
+    });
+    expect(parsed).toEqual({ status: 'ready' });
+  });
+
+  it('deduplicates quarantine backup filenames and rejects symlinks and directories', async () => {
+    const dir = makeTempDir('agy-quarantine-');
+    const target = path.join(dir, 'corrupt.json');
+    fs.writeFileSync(target, '{broken', 'utf8');
+
+    const q1 = await quarantineCorruptFile(target);
+    const q2 = await quarantineCorruptFile(target);
+    expect(q1).toBeTruthy();
+    expect(q2).toBeTruthy();
+    expect(q1).not.toBe(q2);
+    expect(path.basename(q1!)).toMatch(/^corrupt\.json\.corrupt\.\d+\.\d+\.bak$/);
+    expect(path.basename(q2!)).toMatch(/^corrupt\.json\.corrupt\.\d+\.\d+\.bak$/);
+    expect(fs.readFileSync(q1!, 'utf8')).toBe('{broken');
+    expect(fs.readFileSync(q2!, 'utf8')).toBe('{broken');
+
+    // Directories are rejected
+    await expect(quarantineCorruptFile(dir)).rejects.toThrow(/directory/i);
+
+    // Symlinks are rejected before writing quarantine backups
+    const linkPath = path.join(dir, 'link.json');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(target, linkPath, 'file');
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments may disallow file symlinks
+    }
+    if (symlinkCreated) {
+      await expect(quarantineCorruptFile(linkPath)).rejects.toThrow(/symbolic link/i);
+      await expect(
+        readJsonFileOrDefault(linkPath, {}, { quarantineOnCorrupt: true })
+      ).rejects.toThrow(/symbolic link/i);
+    }
+  });
+
+  it('recovers access-policy.json from .bak and enforces fail-closed deny_unassigned when both are corrupt', async () => {
+    const dataDir = makeTempDir('agy-policy-recovery-');
+    const policyPath = path.join(dataDir, 'access-policy.json');
+
+    // First save creates primary; second save creates .bak with the prior policy
+    await saveAccessPolicy(dataDir, {
+      defaultPolicy: 'deny_unassigned',
+      clients: {
+        admin1: {
+          clientId: 'admin1',
+          role: 'admin',
+          allowedFolders: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    await saveAccessPolicy(dataDir, {
+      defaultPolicy: 'first_admin_restrict_others',
+      clients: {
+        admin1: {
+          clientId: 'admin1',
+          role: 'admin',
+          allowedFolders: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-02T00:00:00.000Z',
+        },
+      },
+    });
+    expect(fs.existsSync(`${policyPath}.bak`)).toBe(true);
+
+    // Corrupt primary file -> should recover from .bak
+    fs.writeFileSync(policyPath, '{corrupt primary', 'utf8');
+    const recoveredFromBak = await loadAccessPolicy(dataDir);
+    expect(recoveredFromBak.defaultPolicy).toBe('deny_unassigned');
+    expect(recoveredFromBak.clients.admin1?.role).toBe('admin');
+
+    const filesAfterFirstRecovery = fs.readdirSync(dataDir);
+    expect(
+      filesAfterFirstRecovery.some((f) => /^access-policy\.json\.corrupt\.\d+\.\d+\.bak$/.test(f))
+    ).toBe(true);
+
+    // Corrupt both primary and .bak -> must fail closed with deny_unassigned and empty clients
+    fs.writeFileSync(`${policyPath}.bak`, '{corrupt backup', 'utf8');
+    const failClosedStore = await loadAccessPolicy(dataDir);
+    expect(failClosedStore).toEqual({ defaultPolicy: 'deny_unassigned', clients: {} });
+
+    // Even when agyEnforceClientAcls is false, resolveCallerAccess must stay fail-closed (never open)
+    const caller = await resolveCallerAccess(
+      {
+        dataDir,
+        agyEnforceClientAcls: false,
+        agyAdminClientIds: [],
+      },
+      { authInfo: { clientId: 'unassigned-client' } }
+    );
+    expect(caller.role).toBe('restricted');
+    expect(caller.enforced).toBe(true);
+    expect(caller.source).toBe('unassigned_default_restricted');
+  });
+
+  it('recovers corrupt account-bindings.json and account-pool.json with quarantine backups', async () => {
+    const dataDir = makeTempDir('agy-pool-recovery-');
+    const bindingsPath = path.join(dataDir, 'account-bindings.json');
+    const poolPath = path.join(dataDir, 'account-pool.json');
+
+    fs.writeFileSync(bindingsPath, '{"clientA":', 'utf8');
+    fs.writeFileSync(poolPath, '{bad pool json', 'utf8');
+    fs.writeFileSync(
+      `${poolPath}.bak`,
+      JSON.stringify({
+        acct1: { account: 'acct1', backend: 'windows', updatedAt: '2026-01-01T00:00:00.000Z' },
+      }),
+      'utf8'
+    );
+
+    const bindings = await loadAccountBindings(dataDir);
+    expect(bindings).toEqual({});
+
+    const pool = await loadAccountPool(dataDir);
+    expect(pool.acct1?.account).toBe('acct1');
+
+    const files = fs.readdirSync(dataDir);
+    expect(files.some((f) => /^account-bindings\.json\.corrupt\.\d+\.\d+\.bak$/.test(f))).toBe(true);
+    expect(files.some((f) => /^account-pool\.json\.corrupt\.\d+\.\d+\.bak$/.test(f))).toBe(true);
+  });
+
+  it('preserves strict JSON parse errors in readPlainJsonObject without quarantining', async () => {
+    const dir = makeTempDir('agy-config-strict-');
+    const configPath = path.join(dir, 'mcp_config.json');
+    fs.writeFileSync(configPath, '{"mcpServers": {bad', 'utf8');
+
+    await expect(readPlainJsonObject(configPath, dir)).rejects.toThrow(/Invalid JSON/i);
+
+    const files = fs.readdirSync(dir);
+    expect(files.some((f) => f.includes('.corrupt.'))).toBe(false);
   });
 });

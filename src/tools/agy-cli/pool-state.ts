@@ -20,7 +20,7 @@ import {
   normalizeWinPathForCompare,
   readJsonFileOrDefault,
 } from '../../utils/fs-safe.js';
-import { maskSensitiveString } from '../../utils/logger.js';
+import { createLogger, maskSensitiveString } from '../../utils/logger.js';
 import { WSL_USER_PATTERN } from '../../utils/patterns.js';
 import { detectSessionQuotaInLines, extractAuthEmailFromLines } from './parsers.js';
 import {
@@ -47,6 +47,7 @@ import {
 import { sanitizeAccountName, sanitizeWslDistro, sanitizeWslUser } from './wsl.js';
 import type { GuiHelperExecFn } from '../gui-tools.js';
 
+const log = createLogger('agy-pool-state');
 const runPoolStateMutex = createAsyncMutex();
 
 /**
@@ -544,7 +545,20 @@ async function withTimeoutMs<T>(promise: Promise<T>, timeoutMs: number, fallback
 
 export async function loadAccountBindings(dataDir: string): Promise<AccountBindingsMap> {
   const bindingsPath = path.join(dataDir, 'account-bindings.json');
-  const raw = await readJsonFileOrDefault<unknown>(bindingsPath, {});
+  const raw = await readJsonFileOrDefault<unknown>(bindingsPath, {}, {
+    retryPartialReads: true,
+    quarantineOnCorrupt: true,
+    fallbackToBackup: true,
+    onRecovery: (event) => {
+      log.warn('Recovered corrupt account bindings file', {
+        filePath: event.filePath,
+        quarantinePath: event.quarantinePath,
+        recoveredFromBackup: event.recoveredFromBackup,
+        usedDefault: event.usedDefault,
+        reason: event.error.message,
+      });
+    },
+  });
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }
@@ -575,7 +589,20 @@ export async function saveAccountBinding(
 
 export async function loadAccountPool(dataDir: string): Promise<AccountPoolMap> {
   const poolPath = path.join(dataDir, 'account-pool.json');
-  const raw = await readJsonFileOrDefault<unknown>(poolPath, {});
+  const raw = await readJsonFileOrDefault<unknown>(poolPath, {}, {
+    retryPartialReads: true,
+    quarantineOnCorrupt: true,
+    fallbackToBackup: true,
+    onRecovery: (event) => {
+      log.warn('Recovered corrupt account pool file', {
+        filePath: event.filePath,
+        quarantinePath: event.quarantinePath,
+        recoveredFromBackup: event.recoveredFromBackup,
+        usedDefault: event.usedDefault,
+        reason: event.error.message,
+      });
+    },
+  });
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }

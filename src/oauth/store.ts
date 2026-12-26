@@ -2,9 +2,10 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
 import {
-  atomicWriteFile,
+  quarantineCorruptFile,
   readJsonFileOrDefault,
   restrictPathToCurrentUser,
+  writeFileWithBackup,
 } from '../utils/fs-safe.js';
 import { createLogger } from '../utils/logger.js';
 import {
@@ -216,6 +217,60 @@ function emptyStore(): PersistedOAuthStore {
   };
 }
 
+function salvageOAuthStore(raw: unknown): {
+  store: PersistedOAuthStore;
+  salvaged: { clients: number; refreshTokens: number; accessTokens: number };
+  dropped: { clients: number; refreshTokens: number; accessTokens: number };
+} {
+  const store = emptyStore();
+  const salvaged = { clients: 0, refreshTokens: 0, accessTokens: 0 };
+  const dropped = { clients: 0, refreshTokens: 0, accessTokens: 0 };
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { store, salvaged, dropped };
+  }
+
+  const obj = raw as Record<string, unknown>;
+
+  if (obj.clients && typeof obj.clients === 'object' && !Array.isArray(obj.clients)) {
+    for (const [key, value] of Object.entries(obj.clients as Record<string, unknown>)) {
+      const parsed = StoredClientRecordSchema.safeParse(value);
+      if (parsed.success) {
+        store.clients[key] = parsed.data;
+        salvaged.clients++;
+      } else {
+        dropped.clients++;
+      }
+    }
+  }
+
+  if (obj.refreshTokens && typeof obj.refreshTokens === 'object' && !Array.isArray(obj.refreshTokens)) {
+    for (const [key, value] of Object.entries(obj.refreshTokens as Record<string, unknown>)) {
+      const parsed = StoredRefreshTokenRecordSchema.safeParse(value);
+      if (parsed.success) {
+        store.refreshTokens[key] = parsed.data;
+        salvaged.refreshTokens++;
+      } else {
+        dropped.refreshTokens++;
+      }
+    }
+  }
+
+  if (obj.accessTokens && typeof obj.accessTokens === 'object' && !Array.isArray(obj.accessTokens)) {
+    for (const [key, value] of Object.entries(obj.accessTokens as Record<string, unknown>)) {
+      const parsed = StoredAccessTokenRecordSchema.safeParse(value);
+      if (parsed.success) {
+        store.accessTokens[key] = parsed.data;
+        salvaged.accessTokens++;
+      } else {
+        dropped.accessTokens++;
+      }
+    }
+  }
+
+  return { store, salvaged, dropped };
+}
+
 function toPublicClientInfo(record: StoredClientRecord): OAuthClientInformationFull {
   const info: OAuthClientInformationFull = {
     client_id: record.client_id,
@@ -279,6 +334,7 @@ export class OAuthStore implements OAuthRegisteredClientsStore {
   private initPromise?: Promise<void>;
   private writeChain: Promise<void> = Promise.resolve();
   private aclApplied = false;
+  private backupAclApplied = false;
 
   constructor(options: OAuthStoreOptions) {
     this.storePath = path.resolve(
@@ -326,23 +382,78 @@ export class OAuthStore implements OAuthRegisteredClientsStore {
   }
 
   private async loadFromDisk(): Promise<void> {
-    const raw = await readJsonFileOrDefault<unknown>(this.storePath, emptyStore());
+    let recoveredFromCorruptJson = false;
+    let quarantinePath: string | null = null;
+
+    const raw = await readJsonFileOrDefault<unknown>(this.storePath, emptyStore(), {
+      retryPartialReads: true,
+      quarantineOnCorrupt: true,
+      fallbackToBackup: true,
+      onRecovery: (event) => {
+        recoveredFromCorruptJson = true;
+        quarantinePath = event.quarantinePath;
+        log.warn('Recovered corrupt OAuth store JSON', {
+          filePath: event.filePath,
+          quarantinePath: event.quarantinePath,
+          recoveredFromBackup: event.recoveredFromBackup,
+          usedDefault: event.usedDefault,
+          reason: event.error.message,
+        });
+      },
+    });
+
+    let recoveredFromSchemaMismatch = false;
     const parsed = PersistedOAuthStoreSchema.safeParse(raw);
     if (!parsed.success) {
+      recoveredFromSchemaMismatch = true;
       const details = parsed.error.issues
         .map((issue) => `${issue.path.join('.') || 'store'}: ${issue.message}`)
         .join('; ');
-      throw new Error(`Invalid OAuth store data in "${this.storePath}": ${details}`);
+
+      if (!quarantinePath) {
+        try {
+          quarantinePath = await quarantineCorruptFile(this.storePath, {
+            restrictToCurrentUser: true,
+          });
+        } catch (err) {
+          log.warn('Failed to quarantine invalid OAuth store file', {
+            filePath: this.storePath,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      const { store: salvagedStore, salvaged, dropped } = salvageOAuthStore(raw);
+      this.state = salvagedStore;
+
+      log.warn('Recovered OAuth store after schema validation failure', {
+        filePath: this.storePath,
+        quarantinePath,
+        details,
+        salvaged,
+        dropped,
+      });
+    } else {
+      this.state = {
+        version: 1,
+        clients: { ...parsed.data.clients },
+        refreshTokens: { ...parsed.data.refreshTokens },
+        accessTokens: { ...parsed.data.accessTokens },
+      };
     }
-    this.state = {
-      version: 1,
-      clients: { ...parsed.data.clients },
-      refreshTokens: { ...parsed.data.refreshTokens },
-      accessTokens: { ...parsed.data.accessTokens },
-    };
 
     const pruned = this.pruneExpiredInMemory(Date.now());
-    if (pruned > 0) {
+    const recovered = recoveredFromCorruptJson || recoveredFromSchemaMismatch;
+    if (recovered) {
+      try {
+        await this.persistStateNow({ backup: false });
+      } catch (err) {
+        log.warn('Failed to persist recovered OAuth store; continuing with in-memory state', {
+          filePath: this.storePath,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else if (pruned > 0) {
       await this.persistStateNow();
     }
 
@@ -350,6 +461,7 @@ export class OAuthStore implements OAuthRegisteredClientsStore {
       clients: Object.keys(this.state.clients).length,
       refreshTokens: Object.keys(this.state.refreshTokens).length,
       accessTokens: Object.keys(this.state.accessTokens).length,
+      recovered,
     });
   }
 
@@ -407,13 +519,20 @@ export class OAuthStore implements OAuthRegisteredClientsStore {
     return removed;
   }
 
-  private async persistStateNow(): Promise<void> {
+  private async persistStateNow(options?: { backup?: boolean }): Promise<void> {
     this.pruneExpiredInMemory(Date.now());
     const serialized = `${JSON.stringify(this.state, null, 2)}\n`;
-    await atomicWriteFile(this.storePath, serialized, 'utf8');
+    const { backupPath } = await writeFileWithBackup(this.storePath, serialized, {
+      encoding: 'utf8',
+      backup: options?.backup ?? true,
+    });
     if (!this.aclApplied) {
       this.aclApplied = true;
       await restrictPathToCurrentUser(this.storePath);
+    }
+    if (backupPath && !this.backupAclApplied) {
+      this.backupAclApplied = true;
+      await restrictPathToCurrentUser(backupPath);
     }
   }
 

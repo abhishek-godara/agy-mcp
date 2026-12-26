@@ -14,6 +14,7 @@ import {
 import { loadConfig } from '../src/config.js';
 import { AgyOAuthProvider, createOAuthProvider } from '../src/oauth/provider.js';
 import { createOAuthRouter, requireMcpAuth } from '../src/oauth/router.js';
+import { OAuthStore, sha256Hex } from '../src/oauth/store.js';
 import type { OAuthProviderOptions } from '../src/oauth/types.js';
 
 function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
@@ -1399,6 +1400,153 @@ describe('OAuth 2.1 + PKCE Server', () => {
       // Method guards return 405
       const badMethod = await request(app).get('/oauth/token');
       expect(badMethod.status).toBe(405);
+    });
+  });
+
+  describe('Corrupt JSON state recovery', () => {
+    it('recovers from truncated oauth-store.json, creates quarantine backup, and persists clean state', async () => {
+      const storePath = path.join(tempDir, 'oauth-store.json');
+      const truncated = '{"version":1,"clients":{"broken":';
+      await fsPromises.writeFile(storePath, truncated, 'utf8');
+
+      const provider = createTestProvider();
+      await expect(provider.initialize()).resolves.toBeUndefined();
+
+      const files = await fsPromises.readdir(tempDir);
+      const quarantineFiles = files.filter((f) =>
+        /^oauth-store\.json\.corrupt\.\d+\.\d+\.bak$/.test(f)
+      );
+      expect(quarantineFiles.length).toBe(1);
+      const quarantinedContent = await fsPromises.readFile(
+        path.join(tempDir, quarantineFiles[0]!),
+        'utf8'
+      );
+      expect(quarantinedContent).toBe(truncated);
+
+      const persisted = JSON.parse(await fsPromises.readFile(storePath, 'utf8'));
+      expect(persisted).toEqual({
+        version: 1,
+        clients: {},
+        refreshTokens: {},
+        accessTokens: {},
+      });
+    });
+
+    it('creates .bak backups on persistStateNow and recovers from .bak when primary store is corrupt', async () => {
+      const store1 = new OAuthStore({ dataDir: tempDir });
+      const clientA = await store1.registerClient({
+        redirect_uris: ['https://a.example.com/cb'],
+        token_endpoint_auth_method: 'none',
+        client_name: 'Client A',
+      });
+      // Second write triggers writeFileWithBackup creating oauth-store.json.bak containing clientA
+      await store1.registerClient({
+        redirect_uris: ['https://b.example.com/cb'],
+        token_endpoint_auth_method: 'none',
+        client_name: 'Client B',
+      });
+
+      const storePath = path.join(tempDir, 'oauth-store.json');
+      const backupPath = `${storePath}.bak`;
+      const backupContent = JSON.parse(await fsPromises.readFile(backupPath, 'utf8'));
+      expect(backupContent.clients[clientA.client_id]).toBeDefined();
+
+      // Corrupt primary file
+      await fsPromises.writeFile(storePath, '{not valid json', 'utf8');
+
+      const store2 = new OAuthStore({ dataDir: tempDir });
+      await expect(store2.initialize()).resolves.toBeUndefined();
+
+      const recoveredClient = await store2.getClient(clientA.client_id);
+      expect(recoveredClient?.client_name).toBe('Client A');
+
+      const files = await fsPromises.readdir(tempDir);
+      expect(files.some((f) => /^oauth-store\.json\.corrupt\.\d+\.\d+\.bak$/.test(f))).toBe(true);
+    });
+
+    it('salvages valid clients, refresh tokens, and access tokens when schema validation fails', async () => {
+      const storePath = path.join(tempDir, 'oauth-store.json');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const validAccessHash = sha256Hex('valid-access-token');
+      const validRefreshHash = sha256Hex('valid-refresh-token');
+
+      const mixedPayload = {
+        version: 99, // invalid schema version to trigger PersistedOAuthStoreSchema failure
+        clients: {
+          valid_client: {
+            client_id: 'valid_client',
+            client_id_issued_at: nowSec,
+            redirect_uris: ['https://valid.example.com/cb'],
+            token_endpoint_auth_method: 'none',
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            client_name: 'Valid Client',
+          },
+          corrupt_client: {
+            client_id: '',
+            redirect_uris: [],
+            token_endpoint_auth_method: 'invalid_method',
+          },
+        },
+        refreshTokens: {
+          [validRefreshHash]: {
+            tokenHash: validRefreshHash,
+            clientId: 'valid_client',
+            scopes: ['mcp:tools'],
+            familyId: 'fam-1',
+            issuedAt: nowSec,
+            expiresAt: nowSec + 3600,
+          },
+          bad_refresh: {
+            tokenHash: 'not-a-sha256-hash',
+            clientId: 'valid_client',
+          },
+        },
+        accessTokens: {
+          [validAccessHash]: {
+            tokenHash: validAccessHash,
+            clientId: 'valid_client',
+            scopes: ['mcp:tools'],
+            familyId: 'fam-1',
+            issuedAt: nowSec,
+            expiresAt: nowSec + 3600,
+          },
+          bad_access: {
+            tokenHash: 'short',
+          },
+        },
+      };
+
+      await fsPromises.writeFile(storePath, JSON.stringify(mixedPayload), 'utf8');
+
+      const store = new OAuthStore({ dataDir: tempDir });
+      await expect(store.initialize()).resolves.toBeUndefined();
+
+      expect((await store.getClient('valid_client'))?.client_name).toBe('Valid Client');
+      expect(await store.getClient('corrupt_client')).toBeUndefined();
+      expect((await store.getAccessTokenByRaw('valid-access-token'))?.clientId).toBe('valid_client');
+      expect((await store.getRefreshTokenByRaw('valid-refresh-token'))?.familyId).toBe('fam-1');
+
+      const files = await fsPromises.readdir(tempDir);
+      expect(files.some((f) => /^oauth-store\.json\.corrupt\.\d+\.\d+\.bak$/.test(f))).toBe(true);
+
+      const persisted = JSON.parse(await fsPromises.readFile(storePath, 'utf8'));
+      expect(persisted.version).toBe(1);
+      expect(Object.keys(persisted.clients)).toEqual(['valid_client']);
+      expect(Object.keys(persisted.refreshTokens)).toEqual([validRefreshHash]);
+      expect(Object.keys(persisted.accessTokens)).toEqual([validAccessHash]);
+    });
+
+    it('continues in memory when disk persistence fails during recovery', async () => {
+      const storePath = path.join(tempDir, 'oauth-store.json');
+      await fsPromises.writeFile(storePath, '{truncated', 'utf8');
+
+      const store = new OAuthStore({ dataDir: tempDir });
+      vi.spyOn(store as unknown as { persistStateNow: () => Promise<void> }, 'persistStateNow')
+        .mockRejectedValueOnce(new Error('Simulated disk write failure'));
+
+      await expect(store.initialize()).resolves.toBeUndefined();
+      expect(await store.getClient('nonexistent')).toBeUndefined();
     });
   });
 });

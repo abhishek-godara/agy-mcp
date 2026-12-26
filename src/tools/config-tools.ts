@@ -308,7 +308,7 @@ async function resolveScopeContext(
   };
 }
 
-async function readPlainJsonObject(
+export async function readPlainJsonObject(
   filePath: string,
   allowedRoot: string
 ): Promise<Record<string, unknown>> {
