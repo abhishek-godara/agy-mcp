@@ -19,7 +19,7 @@ import {
   runGuardedTool,
   setKillSwitchPaused,
 } from '../security/guardrails.js';
-import { atomicWriteFile, backupFile, executableOrAliasExists } from '../utils/fs-safe.js';
+import { atomicWriteFile, backupFile, executableOrAliasExists, resolveCanonicalPath } from '../utils/fs-safe.js';
 import { maskSensitiveString } from '../utils/logger.js';
 import { execWindowsTaskkill, killProcessTree } from '../utils/process-kill.js';
 import { execNativeGuiHelper, WindowTargetFields, type GuiHelperExecFn } from './gui-tools.js';
@@ -42,11 +42,17 @@ export type ShellExecFn = (opts: {
   durationMs: number;
 }>;
 
+export type RecyclePathFn = (opts: {
+  targetPath: string;
+  isDirectory: boolean;
+}) => Promise<void>;
+
 export interface WindowsToolsDeps {
   config: AppConfig;
   helperBin?: string;
   execGuiHelper?: GuiHelperExecFn;
   execShell?: ShellExecFn;
+  recyclePath?: RecyclePathFn;
 }
 
 const DISALLOWED_APP_BINARIES = new Set([
@@ -131,6 +137,87 @@ function validateLaunchArguments(
       const dirVal = eqIdx >= 0 ? rawArg.slice(eqIdx + 1) : launchArgs[i + 1] ?? '';
       assertCallerPathAllowed(caller, dirVal, config);
     }
+  }
+}
+
+function assertNotProtectedRoot(
+  safePath: string,
+  config: AppConfig,
+  caller: CallerAccessContext,
+  action: 'delete' | 'recycle'
+): void {
+  const protectedRoots = new Set<string>();
+  for (const p of [
+    config.allowedWorkspaceRoot,
+    config.dataDir,
+    config.auditLogDir,
+    config.geminiHomeDir,
+    BRIDGE_REPO_ROOT,
+    ...caller.allowedFolders,
+  ]) {
+    protectedRoots.add(path.resolve(p).toLowerCase());
+    try {
+      protectedRoots.add(resolveCanonicalPath(p).toLowerCase());
+    } catch {
+      // ignore unresolvable roots
+    }
+  }
+  if (/^[A-Za-z]:\\?$/.test(safePath) || protectedRoots.has(path.resolve(safePath).toLowerCase())) {
+    throw new Error(`Refusing to ${action} protected root directory "${safePath}".`);
+  }
+}
+
+async function defaultRecyclePath(opts: {
+  targetPath: string;
+  isDirectory: boolean;
+}): Promise<void> {
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName Microsoft.VisualBasic',
+    '$target = $env:AGY_FS_SRC',
+    'if (-not (Test-Path -LiteralPath $target)) {',
+    '  throw "Path does not exist: $target"',
+    '}',
+    '$attr = [System.IO.File]::GetAttributes($target)',
+    'if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {',
+    '  throw "Refusing to recycle symbolic link or reparse point: $target"',
+    '}',
+    '$uiOption = [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs',
+    '$recycleOption = [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin',
+    '$cancelOption = [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException',
+    "if ($env:AGY_FS_IS_DIR -eq '1') {",
+    '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($target, $uiOption, $recycleOption, $cancelOption)',
+    '} else {',
+    '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target, $uiOption, $recycleOption, $cancelOption)',
+    '}',
+  ].join('\n');
+
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        shell: false,
+        windowsHide: true,
+        timeout: 60000,
+        env: {
+          ...process.env,
+          AGY_FS_SRC: opts.targetPath,
+          AGY_FS_IS_DIR: opts.isDirectory ? '1' : '0',
+        },
+      }
+    );
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { killed?: boolean; stderr?: string };
+    if (e.killed) {
+      throw new Error(
+        `Timed out moving "${opts.targetPath}" to the Windows Recycle Bin (the drive may have the Recycle Bin disabled or the item may exceed Recycle Bin capacity; permanent deletion was not performed).`
+      );
+    }
+    const detail = maskSensitiveString((e.stderr || e.message || String(err)).trim());
+    throw new Error(
+      `Failed to move "${opts.targetPath}" to the Windows Recycle Bin (permanent deletion was not performed): ${detail}`
+    );
   }
 }
 
@@ -405,6 +492,7 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
   const runHelper: GuiHelperExecFn =
     deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
   const runShell: ShellExecFn = deps.execShell ?? defaultRunShell;
+  const runRecycle: RecyclePathFn = deps.recyclePath ?? defaultRecyclePath;
 
   const guarded = createGuardedRunner(config, 'os');
 
@@ -1027,16 +1115,16 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
   server.registerTool(
     'win_fs_manage',
     {
-      title: 'Manage Files (Mkdir, Copy, Move, Delete, Zip, Unzip)',
+      title: 'Manage Files (Mkdir, Copy, Move, Delete, Recycle, Zip, Unzip)',
       description:
-        'Create directories, copy, move, delete, zip, or unzip files across allowed Windows drives. Delete and destructive overwrites require confirm=true.',
+        'Create directories, copy, move, permanently delete, recycle to the Windows Recycle Bin, zip, or unzip files across allowed Windows drives. Delete, recycle, and destructive overwrites require confirm=true.',
       inputSchema: {
-        action: z.enum(['mkdir', 'copy', 'move', 'delete', 'zip', 'unzip']),
-        path: z.string().min(1).describe('Source path (or directory to create/delete)'),
+        action: z.enum(['mkdir', 'copy', 'move', 'delete', 'recycle', 'zip', 'unzip']),
+        path: z.string().min(1).describe('Source path (or directory to create/delete/recycle)'),
         destination: z.string().optional().describe('Target path for copy, move, zip, or unzip'),
         recursive: z.boolean().optional().default(false),
         overwrite: z.boolean().optional().default(false),
-        confirm: z.boolean().optional().describe('Required true for delete or overwrite=true'),
+        confirm: z.boolean().optional().describe('Required true for delete, recycle, or overwrite=true'),
       },
     },
     async ({ action, path: rawSrc, destination: rawDst, recursive, overwrite, confirm }) =>
@@ -1051,7 +1139,7 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             assertSafeFsMutationTarget(safeDst, caller, action);
           }
 
-          if ((action === 'delete' || overwrite === true) && confirm !== true) {
+          if ((action === 'delete' || action === 'recycle' || overwrite === true) && confirm !== true) {
             throw new Error(
               `win_fs_manage(action="${action}"${overwrite ? ', overwrite=true' : ''}) requires confirm: true.`
             );
@@ -1063,21 +1151,39 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
           }
 
           if (action === 'delete') {
-            const protectedRoots = new Set<string>(
-              [
-                config.allowedWorkspaceRoot,
-                config.dataDir,
-                config.auditLogDir,
-                config.geminiHomeDir,
-                BRIDGE_REPO_ROOT,
-                ...caller.allowedFolders,
-              ].map((p) => path.resolve(p).toLowerCase())
-            );
-            if (/^[A-Za-z]:\\?$/.test(safeSrc) || protectedRoots.has(path.resolve(safeSrc).toLowerCase())) {
-              throw new Error(`Refusing to delete protected root directory "${safeSrc}".`);
-            }
+            assertNotProtectedRoot(safeSrc, config, caller, 'delete');
             await fsPromises.rm(safeSrc, { recursive: Boolean(recursive), force: false });
             return jsonResult({ deleted: true, path: safeSrc, recursive: Boolean(recursive) });
+          }
+
+          if (action === 'recycle') {
+            assertNotProtectedRoot(safeSrc, config, caller, 'recycle');
+            const rawStat = await fsPromises.lstat(path.resolve(rawSrc));
+            if (rawStat.isSymbolicLink()) {
+              throw new Error(
+                `Refusing to recycle symbolic link "${rawSrc}": remove the link explicitly with action="delete" instead.`
+              );
+            }
+            const st = await fsPromises.lstat(safeSrc);
+            if (st.isSymbolicLink()) {
+              throw new Error(
+                `Refusing to recycle symbolic link "${safeSrc}": remove the link explicitly with action="delete" instead.`
+              );
+            }
+            const isDirectory = st.isDirectory();
+            if (!isDirectory && !st.isFile()) {
+              throw new Error(`Refusing to recycle unsupported filesystem entry "${safeSrc}".`);
+            }
+            if (isDirectory && !recursive) {
+              const entries = await fsPromises.readdir(safeSrc);
+              if (entries.length > 0) {
+                throw new Error(
+                  `Refusing to recycle non-empty directory "${safeSrc}" without recursive: true.`
+                );
+              }
+            }
+            await runRecycle({ targetPath: safeSrc, isDirectory });
+            return jsonResult({ recycled: true, path: safeSrc, recursive: Boolean(recursive) });
           }
 
           if (!safeDst) {

@@ -186,7 +186,7 @@ After running those read-only checks, present a short checklist of what is alrea
 | `win_fs_list` | List directories or recursively search files across allowed drives |
 | `win_fs_read` | Read bounded UTF-8 file contents (blocks system and credential folders) |
 | `win_fs_write` | Create, append, or overwrite UTF-8 files on allowed paths |
-| `win_fs_manage` | Create folders, copy, move, delete, zip, or unzip files safely |
+| `win_fs_manage` | Create folders, copy, move, recycle (to Recycle Bin), permanently delete, zip, or unzip files safely |
 | `win_shell_exec` | Execute PowerShell or CMD commands with working-directory containment and timeout |
 | `win_clipboard` | Read, set, or clear Unicode text in the Windows clipboard |
 | `win_safety_control` | Inspect kill-switch state or trigger an immediate emergency pause |

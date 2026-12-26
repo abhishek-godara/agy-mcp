@@ -13,7 +13,7 @@ import {
   setKillSwitchPaused,
 } from '../src/security/guardrails.js';
 import { execNativeGuiHelper, registerGuiTools, type GuiHelperExecFn } from '../src/tools/gui-tools.js';
-import { registerWindowsTools, type ShellExecFn } from '../src/tools/windows-tools.js';
+import { registerWindowsTools, type RecyclePathFn, type ShellExecFn } from '../src/tools/windows-tools.js';
 
 describe('Full Windows Control Tools & Guardrails', () => {
   const closers: Array<() => Promise<void>> = [];
@@ -31,6 +31,7 @@ describe('Full Windows Control Tools & Guardrails', () => {
   async function setupWindowsTestClient(opts: {
     execGuiHelper?: GuiHelperExecFn;
     execShell?: ShellExecFn;
+    recyclePath?: RecyclePathFn;
   } = {}) {
     const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-win-test-'));
     tempRoots.push(rootDir);
@@ -72,6 +73,7 @@ describe('Full Windows Control Tools & Guardrails', () => {
       config,
       execGuiHelper: mockExec,
       ...(opts.execShell ? { execShell: opts.execShell } : {}),
+      ...(opts.recyclePath ? { recyclePath: opts.recyclePath } : {}),
     });
 
     const client = new Client({ name: 'win-test-client', version: '1.0.0' });
@@ -201,6 +203,150 @@ describe('Full Windows Control Tools & Guardrails', () => {
     expect(auditData.auditLogDir).toBe(auditLogDir);
     expect(auditData.entries.some((e) => e.tool === 'win_fs_write' && e.status === 'blocked')).toBe(true);
     expect(auditData.entries.some((e) => e.tool === 'win_fs_manage' && e.status === 'ok')).toBe(true);
+  });
+
+  it('recycles files and directories with confirmation, root protection, symlink/non-empty checks, and audit logging', async () => {
+    const recycledCalls: Array<{ targetPath: string; isDirectory: boolean }> = [];
+    let shouldFailRecycle = false;
+    const { client, workspaceDir, dataDir, auditLogDir } = await setupWindowsTestClient({
+      recyclePath: async (opts) => {
+        if (shouldFailRecycle) {
+          throw new Error('Recycle Bin is disabled or item exceeds Recycle Bin capacity');
+        }
+        recycledCalls.push(opts);
+      },
+    });
+
+    const sampleFile = path.join(workspaceDir, 'recoverable.txt');
+    const emptyDir = path.join(workspaceDir, 'empty-dir');
+    const nonEmptyDir = path.join(workspaceDir, 'non-empty-dir');
+    const nestedFile = path.join(nonEmptyDir, 'child.txt');
+    const missingPath = path.join(workspaceDir, 'does-not-exist.txt');
+    const linkTargetDir = path.join(workspaceDir, 'link-target');
+    const symlinkDir = path.join(workspaceDir, 'link-alias');
+
+    await fsPromises.writeFile(sampleFile, 'keep me recoverable\n', 'utf8');
+    await fsPromises.mkdir(emptyDir, { recursive: true });
+    await fsPromises.mkdir(nonEmptyDir, { recursive: true });
+    await fsPromises.writeFile(nestedFile, 'nested\n', 'utf8');
+    await fsPromises.mkdir(linkTargetDir, { recursive: true });
+    await fsPromises.symlink(linkTargetDir, symlinkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    // 1. Recycle requires confirm=true
+    const blockedNoConfirm = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: sampleFile },
+    })) as CallToolResult;
+    expect(blockedNoConfirm.isError).toBe(true);
+    expect(recycledCalls).toHaveLength(0);
+
+    // 2. Protected root directories are blocked even with confirm=true
+    const blockedWorkspaceRoot = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: workspaceDir, confirm: true, recursive: true },
+    })) as CallToolResult;
+    expect(blockedWorkspaceRoot.isError).toBe(true);
+
+    const blockedDataRoot = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: dataDir, confirm: true, recursive: true },
+    })) as CallToolResult;
+    expect(blockedDataRoot.isError).toBe(true);
+    expect(recycledCalls).toHaveLength(0);
+
+    // 3. Non-existent path fails before calling recyclePath
+    const missingRes = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: missingPath, confirm: true },
+    })) as CallToolResult;
+    expect(missingRes.isError).toBe(true);
+    expect(recycledCalls).toHaveLength(0);
+
+    // 4. Symbolic link / junction is rejected without calling recyclePath
+    const blockedSymlink = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: symlinkDir, confirm: true, recursive: true },
+    })) as CallToolResult;
+    expect(blockedSymlink.isError).toBe(true);
+    expect(recycledCalls).toHaveLength(0);
+
+    // 5. Non-empty directory is rejected when recursive is false
+    const blockedNonEmpty = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: nonEmptyDir, confirm: true },
+    })) as CallToolResult;
+    expect(blockedNonEmpty.isError).toBe(true);
+    expect(recycledCalls).toHaveLength(0);
+
+    const canonicalSampleFile = await fsPromises.realpath(sampleFile);
+    const canonicalEmptyDir = await fsPromises.realpath(emptyDir);
+    const canonicalNonEmptyDir = await fsPromises.realpath(nonEmptyDir);
+
+    // 6. Empty directory succeeds with recursive=false
+    const okEmptyDir = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: emptyDir, confirm: true },
+    })) as CallToolResult;
+    expect(okEmptyDir.isError).toBeFalsy();
+    expect(okEmptyDir.structuredContent).toEqual({
+      recycled: true,
+      path: canonicalEmptyDir,
+      recursive: false,
+    });
+    expect(recycledCalls.at(-1)).toEqual({ targetPath: canonicalEmptyDir, isDirectory: true });
+
+    // 7. Non-empty directory succeeds with recursive=true
+    const okNonEmptyDir = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: nonEmptyDir, confirm: true, recursive: true },
+    })) as CallToolResult;
+    expect(okNonEmptyDir.isError).toBeFalsy();
+    expect(okNonEmptyDir.structuredContent).toEqual({
+      recycled: true,
+      path: canonicalNonEmptyDir,
+      recursive: true,
+    });
+    expect(recycledCalls.at(-1)).toEqual({ targetPath: canonicalNonEmptyDir, isDirectory: true });
+
+    // 8. File recycle succeeds with confirm=true
+    const okFile = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: sampleFile, confirm: true },
+    })) as CallToolResult;
+    expect(okFile.isError).toBeFalsy();
+    expect(okFile.structuredContent).toEqual({
+      recycled: true,
+      path: canonicalSampleFile,
+      recursive: false,
+    });
+    expect(recycledCalls.at(-1)).toEqual({ targetPath: canonicalSampleFile, isDirectory: false });
+
+    // 9. Recycle failure returns an error and does not permanently delete the file
+    shouldFailRecycle = true;
+    const failedRecycle = (await client.callTool({
+      name: 'win_fs_manage',
+      arguments: { action: 'recycle', path: sampleFile, confirm: true },
+    })) as CallToolResult;
+    expect(failedRecycle.isError).toBe(true);
+    expect(await fsPromises.stat(sampleFile)).toBeTruthy();
+
+    // 10. Audit log records blocked and successful recycle operations
+    const auditTail = (await client.callTool({
+      name: 'win_safety_control',
+      arguments: { action: 'audit_tail', limit: 25 },
+    })) as CallToolResult;
+    expect(auditTail.isError).toBeFalsy();
+    const auditData = auditTail.structuredContent as {
+      auditLogDir: string;
+      entries: Array<{ tool: string; action?: string; status: string }>;
+    };
+    expect(auditData.auditLogDir).toBe(auditLogDir);
+    expect(
+      auditData.entries.some((e) => e.tool === 'win_fs_manage' && e.action === 'recycle' && e.status === 'blocked')
+    ).toBe(true);
+    expect(
+      auditData.entries.some((e) => e.tool === 'win_fs_manage' && e.action === 'recycle' && e.status === 'ok')
+    ).toBe(true);
   });
 
   it('enforces local kill switch across GUI & OS mutations and refuses remote unpause', async () => {
