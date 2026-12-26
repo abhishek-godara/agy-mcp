@@ -49,6 +49,28 @@ namespace AgyGuiHelper
 
         public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
+        public const int WM_INPUT = 0x00FF;
+        public const int WM_HOTKEY = 0x0312;
+        public const uint RIDEV_INPUTSINK = 0x00000100;
+        public const uint RIDEV_REMOVE = 0x00000001;
+        public const uint RID_INPUT = 0x10000003;
+        public const uint RIM_TYPEMOUSE = 0;
+        public const uint RIM_TYPEKEYBOARD = 1;
+        public const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
+
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_NOREPEAT = 0x4000;
+        public const uint VK_BACK = 0x08;
+
+        public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint AGY_INJECTED_EXTRA_INFO = 0x4147594D;
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -223,6 +245,1019 @@ namespace AgyGuiHelper
 
         [DllImport("kernel32.dll")]
         public static extern ulong GetTickCount64();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetTickCount();
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTHEADER
+        {
+            public uint dwType;
+            public uint dwSize;
+            public IntPtr hDevice;
+            public IntPtr wParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWMOUSE
+        {
+            public ushort usFlags;
+            public ushort usPadding;
+            public ushort usButtonFlags;
+            public ushort usButtonData;
+            public uint ulRawButtons;
+            public int lLastX;
+            public int lLastY;
+            public uint ulExtraInformation;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RAWINPUTMOUSE
+        {
+            public RAWINPUTHEADER header;
+            public RAWMOUSE mouse;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    }
+
+    internal sealed class GuiHelperException : Exception
+    {
+        public string Code { get; private set; }
+        public long? RetryAfterMs { get; private set; }
+        public long? IdleMs { get; private set; }
+        public int? StepIndex { get; private set; }
+        public int? CompletedSteps { get; private set; }
+
+        public GuiHelperException(
+            string code,
+            string message,
+            long? retryAfterMs = null,
+            long? idleMs = null,
+            int? stepIndex = null,
+            int? completedSteps = null
+        ) : base(message)
+        {
+            Code = code;
+            RetryAfterMs = retryAfterMs;
+            IdleMs = idleMs;
+            StepIndex = stepIndex;
+            CompletedSteps = completedSteps;
+        }
+    }
+
+    internal sealed class GateOverlayForm : Form
+    {
+        private Color _borderColor = Color.FromArgb(245, 158, 11);
+        private string _bannerText = "";
+
+        public GateOverlayForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Magenta;
+            TransparencyKey = Color.Magenta;
+            DoubleBuffered = true;
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_NOACTIVATE
+                    | NativeMethods.WS_EX_TRANSPARENT
+                    | NativeMethods.WS_EX_TOOLWINDOW
+                    | NativeMethods.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        public void ShowOverlay(Rectangle bounds, string bannerText, Color borderColor)
+        {
+            _borderColor = borderColor;
+            _bannerText = bannerText ?? "";
+            Bounds = bounds;
+            if (!Visible)
+            {
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNOACTIVATE);
+            }
+            NativeMethods.SetWindowPos(
+                Handle,
+                NativeMethods.HWND_TOPMOST,
+                bounds.Left,
+                bounds.Top,
+                bounds.Width,
+                bounds.Height,
+                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW
+            );
+            Invalidate();
+        }
+
+        public void HideOverlay()
+        {
+            if (Visible)
+            {
+                Hide();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            int thickness = 4;
+            using (Pen pen = new Pen(_borderColor, thickness))
+            {
+                g.DrawRectangle(
+                    pen,
+                    thickness / 2,
+                    thickness / 2,
+                    Math.Max(1, ClientSize.Width - thickness),
+                    Math.Max(1, ClientSize.Height - thickness)
+                );
+            }
+
+            if (!string.IsNullOrEmpty(_bannerText))
+            {
+                using (Font font = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+                {
+                    SizeF textSize = g.MeasureString(_bannerText, font);
+                    int padX = 14;
+                    int padY = 6;
+                    int boxW = (int)Math.Ceiling(textSize.Width) + padX * 2;
+                    int boxH = (int)Math.Ceiling(textSize.Height) + padY * 2;
+                    int boxX = Math.Max(thickness + 4, (ClientSize.Width - boxW) / 2);
+                    int boxY = thickness + 6;
+                    Rectangle pill = new Rectangle(boxX, boxY, boxW, boxH);
+                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(24, 24, 27)))
+                    using (Pen pillBorder = new Pen(_borderColor, 2))
+                    using (SolidBrush fg = new SolidBrush(_borderColor))
+                    {
+                        g.FillRectangle(bg, pill);
+                        g.DrawRectangle(pillBorder, pill);
+                        g.DrawString(_bannerText, font, fg, boxX + padX, boxY + padY);
+                    }
+                }
+            }
+        }
+    }
+
+    internal sealed class DesktopGateMonitor
+    {
+        private const int ABORT_HOTKEY_ID = 0x4147;
+        private static readonly object StdoutLock = new object();
+        private static DesktopGateMonitor _current;
+
+        private readonly object _stateLock = new object();
+        private MonitorWindow _window;
+        private GateOverlayForm _overlay;
+        private bool _rawInputRegistered;
+        private bool _hotkeyRegistered;
+        private volatile bool _shuttingDown;
+
+        private bool _countdownActive;
+        private bool _leaseActive;
+        private string _activeLeaseId;
+        private int _activeIdleTimeoutMs = 10000;
+        private int _takeoverDeltaUnits = 500;
+        private double _accumulatedMouseDelta;
+        private volatile bool _takeoverTriggered;
+        private string _takeoverReason;
+        private ulong _lastPhysicalInputTick;
+        private ulong _lastAbortTick;
+        private ulong _lastAutomationStartTick;
+        private ulong _lastAutomationEndTick;
+
+        public static DesktopGateMonitor Current
+        {
+            get { return _current; }
+        }
+
+        public static int Run()
+        {
+            var monitor = new DesktopGateMonitor();
+            _current = monitor;
+            try
+            {
+                return monitor.RunMessageLoop();
+            }
+            finally
+            {
+                _current = null;
+            }
+        }
+
+        public static void ThrowIfTakeoverRequested(int? stepIndex)
+        {
+            DesktopGateMonitor monitor = _current;
+            if (monitor == null) return;
+            monitor.CheckAndThrowTakeover(stepIndex);
+        }
+
+        public static void SleepWithTakeoverCheck(int ms, int? stepIndex)
+        {
+            if (ms <= 0)
+            {
+                ThrowIfTakeoverRequested(stepIndex);
+                return;
+            }
+            DesktopGateMonitor monitor = _current;
+            if (monitor == null)
+            {
+                Thread.Sleep(ms);
+                return;
+            }
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                monitor.CheckAndThrowTakeover(stepIndex);
+                int remaining = (int)(ms - sw.ElapsedMilliseconds);
+                if (remaining <= 0) break;
+                Thread.Sleep(Math.Min(20, remaining));
+            }
+            monitor.CheckAndThrowTakeover(stepIndex);
+        }
+
+        private void CheckAndThrowTakeover(int? stepIndex)
+        {
+            string reason = null;
+            int idleTimeout = 10000;
+            lock (_stateLock)
+            {
+                if (_takeoverTriggered)
+                {
+                    reason = _takeoverReason ?? "user_takeover";
+                    idleTimeout = _activeIdleTimeoutMs;
+                }
+            }
+            if (reason != null)
+            {
+                throw new GuiHelperException(
+                    "USER_CONTROL",
+                    string.Format("User reclaimed desktop control ({0}); aborted remote input.", reason),
+                    idleTimeout,
+                    0,
+                    stepIndex,
+                    stepIndex
+                );
+            }
+        }
+
+        private sealed class MonitorWindow : Form
+        {
+            private readonly DesktopGateMonitor _owner;
+
+            public MonitorWindow(DesktopGateMonitor owner)
+            {
+                _owner = owner;
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                Location = new Point(-32000, -32000);
+                Size = new Size(1, 1);
+                Opacity = 0;
+            }
+
+            protected override bool ShowWithoutActivation
+            {
+                get { return true; }
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
+                    return cp;
+                }
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                _owner.RegisterHooks(Handle);
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                _owner.UnregisterHooks(Handle);
+                base.OnHandleDestroyed(e);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == NativeMethods.WM_INPUT)
+                {
+                    _owner.HandleRawInputMessage(m.LParam);
+                    return;
+                }
+                if (m.Msg == NativeMethods.WM_HOTKEY && m.WParam.ToInt32() == ABORT_HOTKEY_ID)
+                {
+                    _owner.HandleAbortHotkey();
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private void RegisterHooks(IntPtr hwnd)
+        {
+            try
+            {
+                var devices = new NativeMethods.RAWINPUTDEVICE[2];
+                // Mouse raw input sink
+                devices[0].usUsagePage = 0x01;
+                devices[0].usUsage = 0x02;
+                devices[0].dwFlags = NativeMethods.RIDEV_INPUTSINK;
+                devices[0].hwndTarget = hwnd;
+                // Keyboard raw input sink (used solely to distinguish physical vs injected idle timestamps)
+                devices[1].usUsagePage = 0x01;
+                devices[1].usUsage = 0x06;
+                devices[1].dwFlags = NativeMethods.RIDEV_INPUTSINK;
+                devices[1].hwndTarget = hwnd;
+
+                _rawInputRegistered = NativeMethods.RegisterRawInputDevices(
+                    devices,
+                    (uint)devices.Length,
+                    (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE))
+                );
+            }
+            catch
+            {
+                _rawInputRegistered = false;
+            }
+
+            try
+            {
+                _hotkeyRegistered = NativeMethods.RegisterHotKey(
+                    hwnd,
+                    ABORT_HOTKEY_ID,
+                    NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_SHIFT | NativeMethods.MOD_NOREPEAT,
+                    NativeMethods.VK_BACK
+                );
+            }
+            catch
+            {
+                _hotkeyRegistered = false;
+            }
+        }
+
+        private void UnregisterHooks(IntPtr hwnd)
+        {
+            if (_hotkeyRegistered)
+            {
+                try { NativeMethods.UnregisterHotKey(hwnd, ABORT_HOTKEY_ID); } catch { }
+                _hotkeyRegistered = false;
+            }
+            if (_rawInputRegistered)
+            {
+                try
+                {
+                    var devices = new NativeMethods.RAWINPUTDEVICE[2];
+                    devices[0].usUsagePage = 0x01;
+                    devices[0].usUsage = 0x02;
+                    devices[0].dwFlags = NativeMethods.RIDEV_REMOVE;
+                    devices[0].hwndTarget = IntPtr.Zero;
+                    devices[1].usUsagePage = 0x01;
+                    devices[1].usUsage = 0x06;
+                    devices[1].dwFlags = NativeMethods.RIDEV_REMOVE;
+                    devices[1].hwndTarget = IntPtr.Zero;
+                    NativeMethods.RegisterRawInputDevices(
+                        devices,
+                        (uint)devices.Length,
+                        (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE))
+                    );
+                }
+                catch
+                {
+                }
+                _rawInputRegistered = false;
+            }
+        }
+
+        private void HandleRawInputMessage(IntPtr hRawInput)
+        {
+            uint headerSize = (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTHEADER));
+            uint dwSize = 0;
+            NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, IntPtr.Zero, ref dwSize, headerSize);
+            if (dwSize == 0 || dwSize > 4096)
+            {
+                return;
+            }
+
+            IntPtr buffer = Marshal.AllocHGlobal((int)dwSize);
+            try
+            {
+                uint copied = NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, buffer, ref dwSize, headerSize);
+                if (copied == unchecked((uint)-1) || copied < headerSize)
+                {
+                    return;
+                }
+
+                NativeMethods.RAWINPUTHEADER header = (NativeMethods.RAWINPUTHEADER)Marshal.PtrToStructure(
+                    buffer,
+                    typeof(NativeMethods.RAWINPUTHEADER)
+                );
+
+                // Ignore synthetic SendInput events (Windows sets hDevice == IntPtr.Zero for injected input)
+                if (header.hDevice == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                ulong nowTick = NativeMethods.GetTickCount64();
+
+                if (header.dwType == NativeMethods.RIM_TYPEKEYBOARD)
+                {
+                    lock (_stateLock)
+                    {
+                        _lastPhysicalInputTick = nowTick;
+                    }
+                    return;
+                }
+
+                if (header.dwType != NativeMethods.RIM_TYPEMOUSE)
+                {
+                    return;
+                }
+
+                int minMouseSize = Marshal.SizeOf(typeof(NativeMethods.RAWINPUTMOUSE));
+                if (copied < (uint)minMouseSize)
+                {
+                    return;
+                }
+
+                NativeMethods.RAWINPUTMOUSE rawMouse = (NativeMethods.RAWINPUTMOUSE)Marshal.PtrToStructure(
+                    buffer,
+                    typeof(NativeMethods.RAWINPUTMOUSE)
+                );
+
+                if (rawMouse.mouse.ulExtraInformation == NativeMethods.AGY_INJECTED_EXTRA_INFO)
+                {
+                    return;
+                }
+                if ((rawMouse.mouse.usFlags & NativeMethods.MOUSE_MOVE_ABSOLUTE) != 0)
+                {
+                    return;
+                }
+
+                int dx = rawMouse.mouse.lLastX;
+                int dy = rawMouse.mouse.lLastY;
+                double dist = Math.Sqrt((double)dx * dx + (double)dy * dy);
+
+                lock (_stateLock)
+                {
+                    if (dist > 0 || rawMouse.mouse.usButtonFlags != 0)
+                    {
+                        _lastPhysicalInputTick = nowTick;
+                    }
+                    if ((_countdownActive || _leaseActive) && dist > 0)
+                    {
+                        _accumulatedMouseDelta += dist;
+                        if (_accumulatedMouseDelta >= _takeoverDeltaUnits && !_takeoverTriggered)
+                        {
+                            _takeoverTriggered = true;
+                            _takeoverReason = "physical_mouse_movement";
+                            _lastAbortTick = nowTick;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        private void HandleAbortHotkey()
+        {
+            ulong nowTick = NativeMethods.GetTickCount64();
+            lock (_stateLock)
+            {
+                _lastPhysicalInputTick = nowTick;
+                _lastAbortTick = nowTick;
+                _takeoverTriggered = true;
+                _takeoverReason = "abort_hotkey";
+            }
+        }
+
+        private long GetEffectiveIdleMs()
+        {
+            ulong now64 = NativeMethods.GetTickCount64();
+            long osIdleMs = 0;
+
+            var lii = new NativeMethods.LASTINPUTINFO();
+            lii.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.LASTINPUTINFO));
+            if (NativeMethods.GetLastInputInfo(ref lii))
+            {
+                uint elapsed = unchecked(NativeMethods.GetTickCount() - lii.dwTime);
+                osIdleMs = (long)elapsed;
+            }
+
+            lock (_stateLock)
+            {
+                // Enforce cooldown window after explicit abort hotkey or takeover
+                if (_lastAbortTick > 0 && now64 >= _lastAbortTick)
+                {
+                    long sinceAbort = (long)(now64 - _lastAbortTick);
+                    if (sinceAbort < osIdleMs)
+                    {
+                        osIdleMs = sinceAbort;
+                    }
+                }
+
+                // If GetLastInputInfo reflects our own SendInput during a recent lease and no physical
+                // input occurred since the lease started, use the physical input idle time instead.
+                if (_lastAutomationEndTick > 0 && now64 >= _lastAutomationEndTick)
+                {
+                    long osInputApproxTick = (long)now64 - osIdleMs;
+                    bool osInputWasDuringAutomation =
+                        osInputApproxTick >= (long)_lastAutomationStartTick - 50 &&
+                        osInputApproxTick <= (long)_lastAutomationEndTick + 100;
+                    bool noPhysicalInputSinceAutomation = _lastPhysicalInputTick < _lastAutomationStartTick;
+                    if (osInputWasDuringAutomation && noPhysicalInputSinceAutomation && _lastPhysicalInputTick > 0)
+                    {
+                        return (long)(now64 - _lastPhysicalInputTick);
+                    }
+                }
+
+                if (_lastPhysicalInputTick > 0 && now64 >= _lastPhysicalInputTick)
+                {
+                    long physicalIdle = (long)(now64 - _lastPhysicalInputTick);
+                    if (physicalIdle < osIdleMs)
+                    {
+                        return physicalIdle;
+                    }
+                }
+            }
+
+            return Math.Max(0, osIdleMs);
+        }
+
+        private Rectangle GetActiveMonitorBounds()
+        {
+            try
+            {
+                NativeMethods.POINT pt;
+                if (NativeMethods.GetCursorPos(out pt))
+                {
+                    return Screen.FromPoint(new Point(pt.X, pt.Y)).Bounds;
+                }
+            }
+            catch
+            {
+            }
+            return Screen.PrimaryScreen.Bounds;
+        }
+
+        private void ShowOverlayUi(string bannerText, Color borderColor)
+        {
+            if (_shuttingDown || _window == null || !_window.IsHandleCreated) return;
+            try
+            {
+                _window.BeginInvoke(new Action(delegate
+                {
+                    if (_shuttingDown || _overlay == null || _overlay.IsDisposed) return;
+                    _overlay.ShowOverlay(GetActiveMonitorBounds(), bannerText, borderColor);
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private void HideOverlayUi()
+        {
+            if (_window == null || !_window.IsHandleCreated) return;
+            try
+            {
+                _window.BeginInvoke(new Action(delegate
+                {
+                    if (_overlay == null || _overlay.IsDisposed) return;
+                    _overlay.HideOverlay();
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private void RequestExitUi()
+        {
+            _shuttingDown = true;
+            if (_window == null || !_window.IsHandleCreated)
+            {
+                return;
+            }
+            try
+            {
+                _window.BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        if (_overlay != null && !_overlay.IsDisposed)
+                        {
+                            _overlay.HideOverlay();
+                            _overlay.Close();
+                            _overlay.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        if (_window != null && !_window.IsDisposed)
+                        {
+                            _window.Close();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    Application.ExitThread();
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private static void WriteMonitorResponse(Dictionary<string, object> resp)
+        {
+            string json = Program.SerializeJson(resp);
+            lock (StdoutLock)
+            {
+                Console.WriteLine(json);
+                Console.Out.Flush();
+            }
+        }
+
+        private void ProcessStdinLoop()
+        {
+            try
+            {
+                string line;
+                while (!_shuttingDown && (line = Console.In.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    ProcessCommandLine(line);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                RequestExitUi();
+            }
+        }
+
+        private void ProcessCommandLine(string line)
+        {
+            object idVal = null;
+            try
+            {
+                Dictionary<string, object> msg = Program.DeserializeJson(line);
+                if (msg == null) return;
+                msg.TryGetValue("id", out idVal);
+                string cmd = Program.GetStringPublic(msg, "cmd", "").ToLowerInvariant();
+
+                switch (cmd)
+                {
+                    case "ping":
+                    case "status":
+                        {
+                            var res = new Dictionary<string, object>();
+                            res["ok"] = true;
+                            if (idVal != null) res["id"] = idVal;
+                            res["idleMs"] = GetEffectiveIdleMs();
+                            lock (_stateLock)
+                            {
+                                res["leaseActive"] = _leaseActive;
+                                if (_activeLeaseId != null) res["leaseId"] = _activeLeaseId;
+                                res["takeoverTriggered"] = _takeoverTriggered;
+                                if (_takeoverReason != null) res["takeoverReason"] = _takeoverReason;
+                            }
+                            res["hotkeyRegistered"] = _hotkeyRegistered;
+                            res["rawInputRegistered"] = _rawInputRegistered;
+                            WriteMonitorResponse(res);
+                            break;
+                        }
+                    case "acquire":
+                        HandleAcquireCommand(idVal, msg);
+                        break;
+                    case "exec":
+                        HandleExecCommand(idVal, msg);
+                        break;
+                    case "release":
+                        HandleReleaseCommand(idVal);
+                        break;
+                    case "shutdown":
+                        {
+                            HandleReleaseCommand(null);
+                            var res = new Dictionary<string, object>();
+                            res["ok"] = true;
+                            if (idVal != null) res["id"] = idVal;
+                            WriteMonitorResponse(res);
+                            RequestExitUi();
+                            break;
+                        }
+                    default:
+                        {
+                            var err = Program.BuildErrorDictPublic("Unsupported gate monitor command: " + cmd, null, null, null, null, null);
+                            if (idVal != null) err["id"] = idVal;
+                            WriteMonitorResponse(err);
+                            break;
+                        }
+                }
+            }
+            catch (GuiHelperException gex)
+            {
+                var err = Program.BuildErrorDictPublic(gex.Message, gex.Code, gex.RetryAfterMs, gex.IdleMs, gex.StepIndex, gex.CompletedSteps);
+                if (idVal != null) err["id"] = idVal;
+                WriteMonitorResponse(err);
+            }
+            catch (Exception ex)
+            {
+                var err = Program.BuildErrorDictPublic(ex.Message, null, null, null, null, null);
+                if (idVal != null) err["id"] = idVal;
+                WriteMonitorResponse(err);
+            }
+        }
+
+        private void HandleAcquireCommand(object idVal, Dictionary<string, object> msg)
+        {
+            int idleTimeoutMs = Math.Max(0, Program.GetIntPublic(msg, "idleTimeoutMs", 10000));
+            int consentCountdownMs = Math.Max(0, Program.GetIntPublic(msg, "consentCountdownMs", 3000));
+            int takeoverDeltaUnits = Math.Max(50, Program.GetIntPublic(msg, "takeoverDeltaUnits", 500));
+            bool showOverlay = Program.GetBoolPublic(msg, "overlay", true);
+            string toolName = Program.GetStringPublic(msg, "tool", "desktop");
+
+            long idleMs = GetEffectiveIdleMs();
+            if (idleMs < idleTimeoutMs)
+            {
+                long retryAfterMs = Math.Max(1, idleTimeoutMs - idleMs);
+                var err = Program.BuildErrorDictPublic(
+                    string.Format("Desktop is active (user input {0}ms ago; idle timeout {1}ms).", idleMs, idleTimeoutMs),
+                    "USER_CONTROL",
+                    retryAfterMs,
+                    idleMs,
+                    null,
+                    null
+                );
+                if (idVal != null) err["id"] = idVal;
+                WriteMonitorResponse(err);
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                _activeIdleTimeoutMs = idleTimeoutMs;
+                _takeoverDeltaUnits = takeoverDeltaUnits;
+                _accumulatedMouseDelta = 0;
+                _takeoverTriggered = false;
+                _takeoverReason = null;
+                _countdownActive = consentCountdownMs > 0;
+            }
+
+            if (consentCountdownMs > 0)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                long lastShownSec = -1;
+                while (sw.ElapsedMilliseconds < consentCountdownMs)
+                {
+                    if (_shuttingDown)
+                    {
+                        break;
+                    }
+                    bool aborted;
+                    string reason;
+                    lock (_stateLock)
+                    {
+                        aborted = _takeoverTriggered;
+                        reason = _takeoverReason;
+                    }
+                    if (aborted)
+                    {
+                        lock (_stateLock)
+                        {
+                            _countdownActive = false;
+                        }
+                        if (showOverlay) HideOverlayUi();
+                        var err = Program.BuildErrorDictPublic(
+                            string.Format("User cancelled desktop automation during consent countdown ({0}).", reason ?? "user_input"),
+                            "CONTROL_DENIED",
+                            idleTimeoutMs,
+                            0,
+                            null,
+                            null
+                        );
+                        if (idVal != null) err["id"] = idVal;
+                        WriteMonitorResponse(err);
+                        return;
+                    }
+
+                    if (showOverlay)
+                    {
+                        long remainingMs = Math.Max(0, consentCountdownMs - sw.ElapsedMilliseconds);
+                        long sec = (long)Math.Ceiling(remainingMs / 1000.0);
+                        if (sec != lastShownSec)
+                        {
+                            lastShownSec = sec;
+                            ShowOverlayUi(
+                                string.Format("Remote desktop action ({0}) in {1}s — move mouse or press Ctrl+Alt+Shift+Backspace to cancel", toolName, sec),
+                                Color.FromArgb(245, 158, 11)
+                            );
+                        }
+                    }
+
+                    int sleepSlice = (int)Math.Min(25, Math.Max(1, consentCountdownMs - sw.ElapsedMilliseconds));
+                    Thread.Sleep(sleepSlice);
+                }
+            }
+
+            string leaseId = Guid.NewGuid().ToString("N");
+            lock (_stateLock)
+            {
+                _countdownActive = false;
+                if (_takeoverTriggered)
+                {
+                    if (showOverlay) HideOverlayUi();
+                    var err = Program.BuildErrorDictPublic(
+                        string.Format("User cancelled desktop automation during consent countdown ({0}).", _takeoverReason ?? "user_input"),
+                        "CONTROL_DENIED",
+                        idleTimeoutMs,
+                        0,
+                        null,
+                        null
+                    );
+                    if (idVal != null) err["id"] = idVal;
+                    WriteMonitorResponse(err);
+                    return;
+                }
+                _accumulatedMouseDelta = 0;
+                _leaseActive = true;
+                _activeLeaseId = leaseId;
+                _lastAutomationStartTick = NativeMethods.GetTickCount64();
+            }
+
+            if (showOverlay)
+            {
+                ShowOverlayUi(
+                    string.Format("Remote desktop control active ({0}) — move mouse or press Ctrl+Alt+Shift+Backspace to take over", toolName),
+                    Color.FromArgb(217, 119, 6)
+                );
+            }
+
+            var ok = new Dictionary<string, object>();
+            ok["ok"] = true;
+            if (idVal != null) ok["id"] = idVal;
+            ok["leaseId"] = leaseId;
+            ok["idleMs"] = idleMs;
+            WriteMonitorResponse(ok);
+        }
+
+        private void HandleExecCommand(object idVal, Dictionary<string, object> msg)
+        {
+            object payloadObj;
+            if (!msg.TryGetValue("payload", out payloadObj) || !(payloadObj is Dictionary<string, object>))
+            {
+                var err = Program.BuildErrorDictPublic("Missing payload object for exec command", null, null, null, null, null);
+                if (idVal != null) err["id"] = idVal;
+                WriteMonitorResponse(err);
+                return;
+            }
+
+            Dictionary<string, object> payload = (Dictionary<string, object>)payloadObj;
+            Dictionary<string, object> execResult = null;
+            Exception execError = null;
+
+            Thread staThread = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    ThrowIfTakeoverRequested(null);
+                    execResult = Program.DispatchAction(payload);
+                    execResult["ok"] = true;
+                }
+                catch (Exception ex)
+                {
+                    execError = ex;
+                }
+            }));
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+            staThread.Join();
+
+            lock (_stateLock)
+            {
+                _lastAutomationEndTick = NativeMethods.GetTickCount64();
+            }
+
+            if (execError != null)
+            {
+                GuiHelperException gex = execError as GuiHelperException;
+                if (gex != null)
+                {
+                    var err = Program.BuildErrorDictPublic(gex.Message, gex.Code, gex.RetryAfterMs, gex.IdleMs, gex.StepIndex, gex.CompletedSteps);
+                    if (idVal != null) err["id"] = idVal;
+                    WriteMonitorResponse(err);
+                    return;
+                }
+                var genericErr = Program.BuildErrorDictPublic(execError.Message, null, null, null, null, null);
+                if (idVal != null) genericErr["id"] = idVal;
+                WriteMonitorResponse(genericErr);
+                return;
+            }
+
+            var resp = new Dictionary<string, object>();
+            resp["ok"] = true;
+            if (idVal != null) resp["id"] = idVal;
+            resp["result"] = execResult;
+            WriteMonitorResponse(resp);
+        }
+
+        private void HandleReleaseCommand(object idVal)
+        {
+            lock (_stateLock)
+            {
+                if (_leaseActive)
+                {
+                    _lastAutomationEndTick = NativeMethods.GetTickCount64();
+                }
+                _countdownActive = false;
+                _leaseActive = false;
+                _activeLeaseId = null;
+                _accumulatedMouseDelta = 0;
+            }
+            HideOverlayUi();
+            if (idVal != null)
+            {
+                var res = new Dictionary<string, object>();
+                res["ok"] = true;
+                res["id"] = idVal;
+                WriteMonitorResponse(res);
+            }
+        }
+
+        private int RunMessageLoop()
+        {
+            _window = new MonitorWindow(this);
+            _overlay = new GateOverlayForm();
+            // Force window handle creation so raw input and hotkey register immediately
+            IntPtr h = _window.Handle;
+            if (h == IntPtr.Zero)
+            {
+                return 1;
+            }
+
+            Thread stdinThread = new Thread(new ThreadStart(ProcessStdinLoop));
+            stdinThread.IsBackground = true;
+            stdinThread.Start();
+
+            Application.Run();
+            return 0;
+        }
     }
 
     internal sealed class WindowInfo
@@ -261,6 +1296,11 @@ namespace AgyGuiHelper
             Console.OutputEncoding = Encoding.UTF8;
             Console.InputEncoding = Encoding.UTF8;
 
+            if (args != null && args.Length > 0 && string.Equals(args[0], "--gate-monitor", StringComparison.OrdinalIgnoreCase))
+            {
+                return DesktopGateMonitor.Run();
+            }
+
             try
             {
                 string rawInput = Console.In.ReadToEnd();
@@ -277,70 +1317,98 @@ namespace AgyGuiHelper
                     return 1;
                 }
 
-                string action = GetString(cmd, "action", "");
-                Dictionary<string, object> result;
-
-                switch (action)
-                {
-                    case "list_windows":
-                        result = HandleListWindows(cmd);
-                        break;
-                    case "focus_window":
-                        result = HandleFocusWindow(cmd);
-                        break;
-                    case "screenshot":
-                        result = HandleScreenshot(cmd);
-                        break;
-                    case "inspect_ui":
-                        result = HandleInspectUi(cmd);
-                        break;
-                    case "ui_action":
-                        result = HandleUiAction(cmd);
-                        break;
-                    case "mouse":
-                        result = HandleMouse(cmd);
-                        break;
-                    case "keyboard":
-                        result = HandleKeyboard(cmd);
-                        break;
-                    case "send_prompt":
-                        result = HandleSendPrompt(cmd);
-                        break;
-                    case "find_and_act":
-                        result = HandleFindAndAct(cmd);
-                        break;
-                    case "open_and_prompt":
-                        result = HandleOpenAndPrompt(cmd);
-                        break;
-                    case "batch":
-                        result = HandleBatch(cmd);
-                        break;
-                    case "window_manage":
-                        result = HandleWindowManage(cmd);
-                        break;
-                    case "clipboard":
-                        result = HandleClipboard(cmd);
-                        break;
-                    case "list_processes":
-                        result = HandleListProcesses(cmd);
-                        break;
-                    case "system_info":
-                        result = HandleSystemInfo(cmd);
-                        break;
-                    default:
-                        WriteError("Unsupported GUI helper action: " + action);
-                        return 1;
-                }
-
+                Dictionary<string, object> result = DispatchAction(cmd);
                 result["ok"] = true;
                 Console.WriteLine(Json.Serialize(result));
                 return 0;
+            }
+            catch (GuiHelperException gex)
+            {
+                WriteError(gex.Message, gex.Code, gex.RetryAfterMs, gex.IdleMs, gex.StepIndex, gex.CompletedSteps);
+                return 1;
             }
             catch (Exception ex)
             {
                 WriteError(ex.Message);
                 return 1;
             }
+        }
+
+        internal static Dictionary<string, object> DispatchAction(Dictionary<string, object> cmd)
+        {
+            string action = GetString(cmd, "action", "");
+            switch (action)
+            {
+                case "list_windows":
+                    return HandleListWindows(cmd);
+                case "focus_window":
+                    return HandleFocusWindow(cmd);
+                case "screenshot":
+                    return HandleScreenshot(cmd);
+                case "inspect_ui":
+                    return HandleInspectUi(cmd);
+                case "ui_action":
+                    return HandleUiAction(cmd);
+                case "mouse":
+                    return HandleMouse(cmd);
+                case "keyboard":
+                    return HandleKeyboard(cmd);
+                case "send_prompt":
+                    return HandleSendPrompt(cmd);
+                case "find_and_act":
+                    return HandleFindAndAct(cmd);
+                case "open_and_prompt":
+                    return HandleOpenAndPrompt(cmd);
+                case "batch":
+                    return HandleBatch(cmd);
+                case "window_manage":
+                    return HandleWindowManage(cmd);
+                case "clipboard":
+                    return HandleClipboard(cmd);
+                case "list_processes":
+                    return HandleListProcesses(cmd);
+                case "system_info":
+                    return HandleSystemInfo(cmd);
+                default:
+                    throw new ArgumentException("Unsupported GUI helper action: " + action);
+            }
+        }
+
+        internal static string SerializeJson(object obj)
+        {
+            return Json.Serialize(obj);
+        }
+
+        internal static Dictionary<string, object> DeserializeJson(string raw)
+        {
+            return Json.Deserialize<Dictionary<string, object>>(raw);
+        }
+
+        internal static string GetStringPublic(Dictionary<string, object> obj, string key, string fallback)
+        {
+            return GetString(obj, key, fallback);
+        }
+
+        internal static bool GetBoolPublic(Dictionary<string, object> obj, string key, bool fallback)
+        {
+            return GetBool(obj, key, fallback);
+        }
+
+        internal static int GetIntPublic(Dictionary<string, object> obj, string key, int fallback)
+        {
+            return GetInt(obj, key, fallback);
+        }
+
+        internal static Dictionary<string, object> BuildErrorDictPublic(
+            string message,
+            string code,
+            long? retryAfterMs,
+            long? idleMs,
+            int? stepIndex,
+            int? completedSteps
+        )
+        {
+            return BuildErrorDict(message, code, retryAfterMs, idleMs, stepIndex, completedSteps);
         }
 
         private static void EnableDpiAwareness()
@@ -364,12 +1432,36 @@ namespace AgyGuiHelper
             }
         }
 
-        private static void WriteError(string message)
+        private static Dictionary<string, object> BuildErrorDict(
+            string message,
+            string code = null,
+            long? retryAfterMs = null,
+            long? idleMs = null,
+            int? stepIndex = null,
+            int? completedSteps = null
+        )
         {
             var err = new Dictionary<string, object>();
             err["ok"] = false;
             err["error"] = message ?? "Unknown error";
-            Console.WriteLine(Json.Serialize(err));
+            if (!string.IsNullOrEmpty(code)) err["code"] = code;
+            if (retryAfterMs.HasValue) err["retryAfterMs"] = retryAfterMs.Value;
+            if (idleMs.HasValue) err["idleMs"] = idleMs.Value;
+            if (stepIndex.HasValue) err["stepIndex"] = stepIndex.Value;
+            if (completedSteps.HasValue) err["completedSteps"] = completedSteps.Value;
+            return err;
+        }
+
+        private static void WriteError(
+            string message,
+            string code = null,
+            long? retryAfterMs = null,
+            long? idleMs = null,
+            int? stepIndex = null,
+            int? completedSteps = null
+        )
+        {
+            Console.WriteLine(Json.Serialize(BuildErrorDict(message, code, retryAfterMs, idleMs, stepIndex, completedSteps)));
         }
 
         private static string GetString(Dictionary<string, object> obj, string key, string fallback)
@@ -2167,7 +3259,7 @@ namespace AgyGuiHelper
             inp.U.mi.mouseData = mouseData;
             inp.U.mi.dwFlags = flags;
             inp.U.mi.time = 0;
-            inp.U.mi.dwExtraInfo = IntPtr.Zero;
+            inp.U.mi.dwExtraInfo = new IntPtr(unchecked((int)NativeMethods.AGY_INJECTED_EXTRA_INFO));
             NativeMethods.SendInput(1, new NativeMethods.INPUT[] { inp }, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
         }
 
@@ -2893,7 +3985,8 @@ namespace AgyGuiHelper
                 }
             }
 
-            throw new InvalidOperationException(
+            throw new GuiHelperException(
+                "ELEMENT_NOT_FOUND",
                 string.Format(
                     "UI element not found inside Antigravity window after {0} scroll(s) (name=\"{1}\", controlType=\"{2}\", automationId=\"{3}\").",
                     scrollsPerformed, name, controlType, automationId
@@ -2932,7 +4025,10 @@ namespace AgyGuiHelper
 
             if (matches.Count == 0)
             {
-                throw new InvalidOperationException("No matching UI element found inside target window (" + target.processName + ").");
+                throw new GuiHelperException(
+                    "ELEMENT_NOT_FOUND",
+                    "No matching UI element found inside target window (" + target.processName + ")."
+                );
             }
             if (matchIndex >= matches.Count)
             {
@@ -3084,18 +4180,31 @@ namespace AgyGuiHelper
                     double rawEndX = GetDouble(cmd, "endX", rawX);
                     double rawEndY = GetDouble(cmd, "endY", rawY);
                     Point endPt = ResolvePointInAntigravityWindow(target, rawEndX, rawEndY, coordSpace, imageWidth, imageHeight);
+                    DesktopGateMonitor.ThrowIfTakeoverRequested(null);
                     NativeMethods.SetCursorPos(pt.X, pt.Y);
-                    Thread.Sleep(35);
-                    SendMouseInput(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0);
-                    int steps = 12;
-                    for (int s = 1; s <= steps; s++)
+                    DesktopGateMonitor.SleepWithTakeoverCheck(35, null);
+                    bool leftButtonHeld = false;
+                    try
                     {
-                        int ix = pt.X + (int)Math.Round(((endPt.X - pt.X) * s) / (double)steps);
-                        int iy = pt.Y + (int)Math.Round(((endPt.Y - pt.Y) * s) / (double)steps);
-                        NativeMethods.SetCursorPos(ix, iy);
-                        Thread.Sleep(12);
+                        SendMouseInput(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0);
+                        leftButtonHeld = true;
+                        int steps = 12;
+                        for (int s = 1; s <= steps; s++)
+                        {
+                            DesktopGateMonitor.ThrowIfTakeoverRequested(null);
+                            int ix = pt.X + (int)Math.Round(((endPt.X - pt.X) * s) / (double)steps);
+                            int iy = pt.Y + (int)Math.Round(((endPt.Y - pt.Y) * s) / (double)steps);
+                            NativeMethods.SetCursorPos(ix, iy);
+                            DesktopGateMonitor.SleepWithTakeoverCheck(12, null);
+                        }
                     }
-                    SendMouseInput(NativeMethods.MOUSEEVENTF_LEFTUP, 0);
+                    finally
+                    {
+                        if (leftButtonHeld)
+                        {
+                            SendMouseInput(NativeMethods.MOUSEEVENTF_LEFTUP, 0);
+                        }
+                    }
                     break;
                 default:
                     throw new ArgumentException("Unsupported mouseAction: " + mouseAction);
@@ -3459,6 +4568,7 @@ namespace AgyGuiHelper
 
             for (int i = 0; i < steps.Count; i++)
             {
+                DesktopGateMonitor.ThrowIfTakeoverRequested(i);
                 Dictionary<string, object> step = steps[i];
                 string stepType = GetString(step, "type", "").ToLowerInvariant();
                 Stopwatch stepSw = Stopwatch.StartNew();
@@ -3501,7 +4611,7 @@ namespace AgyGuiHelper
                                 target, node, act, GetString(step, "text", ""), GetBool(step, "clearFirst", true)
                             );
                             int waitAfter = Math.Max(0, Math.Min(15000, GetInt(step, "waitMs", 120)));
-                            if (waitAfter > 0) Thread.Sleep(waitAfter);
+                            if (waitAfter > 0) DesktopGateMonitor.SleepWithTakeoverCheck(waitAfter, i);
                             detail = new Dictionary<string, object>();
                             detail["action"] = act;
                             detail["findMethod"] = fMethod;
@@ -3517,7 +4627,7 @@ namespace AgyGuiHelper
                             }
                             detail = ExecuteMouseCore(target, step);
                             int mouseWait = Math.Max(0, Math.Min(15000, GetInt(step, "waitMs", 60)));
-                            if (mouseWait > 0) Thread.Sleep(mouseWait);
+                            if (mouseWait > 0) DesktopGateMonitor.SleepWithTakeoverCheck(mouseWait, i);
                             break;
 
                         case "keyboard":
@@ -3551,7 +4661,7 @@ namespace AgyGuiHelper
 
                         case "sleep":
                             int sleepMs = Math.Max(0, Math.Min(15000, GetInt(step, "waitMs", GetInt(step, "delayMs", 300))));
-                            if (sleepMs > 0) Thread.Sleep(sleepMs);
+                            if (sleepMs > 0) DesktopGateMonitor.SleepWithTakeoverCheck(sleepMs, i);
                             detail = new Dictionary<string, object>();
                             detail["sleptMs"] = sleepMs;
                             break;
@@ -3564,6 +4674,28 @@ namespace AgyGuiHelper
                     entry["durationMs"] = stepSw.ElapsedMilliseconds;
                     entry["result"] = detail;
                     stepResults.Add(entry);
+                }
+                catch (GuiHelperException gex)
+                {
+                    if (string.Equals(gex.Code, "USER_CONTROL", StringComparison.Ordinal) ||
+                        string.Equals(gex.Code, "CONTROL_DENIED", StringComparison.Ordinal))
+                    {
+                        throw new GuiHelperException(
+                            gex.Code,
+                            gex.Message,
+                            gex.RetryAfterMs,
+                            gex.IdleMs,
+                            i,
+                            i
+                        );
+                    }
+                    allOk = false;
+                    entry["ok"] = false;
+                    entry["durationMs"] = stepSw.ElapsedMilliseconds;
+                    entry["code"] = gex.Code;
+                    entry["error"] = gex.Message;
+                    stepResults.Add(entry);
+                    if (stopOnError) break;
                 }
                 catch (Exception ex)
                 {

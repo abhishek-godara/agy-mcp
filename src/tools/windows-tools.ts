@@ -10,6 +10,10 @@ import type { AppConfig } from '../config.js';
 import { assertCallerPathAllowed, type CallerAccessContext } from '../security/access-policy.js';
 import { readAuditTail, readExchangeTail } from '../security/audit-log.js';
 import {
+  getActiveDesktopGateLease,
+  type DesktopGateController,
+} from '../security/desktop-gate.js';
+import {
   assertSafeKillTarget,
   BRIDGE_REPO_ROOT,
   createGuardedRunner,
@@ -47,6 +51,7 @@ export interface WindowsToolsDeps {
   helperBin?: string;
   execGuiHelper?: GuiHelperExecFn;
   execShell?: ShellExecFn;
+  desktopGate?: DesktopGateController;
 }
 
 const DISALLOWED_APP_BINARIES = new Set([
@@ -402,11 +407,20 @@ function globPatternToRegex(pattern: string): RegExp {
 
 export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps): void {
   const { config } = deps;
-  const runHelper: GuiHelperExecFn =
+  const baseRunHelper: GuiHelperExecFn =
     deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
+  const runHelper: GuiHelperExecFn = (payload) => {
+    const leaseExec = getActiveDesktopGateLease()?.exec;
+    if (leaseExec) {
+      return leaseExec(payload);
+    }
+    return baseRunHelper(payload);
+  };
   const runShell: ShellExecFn = deps.execShell ?? defaultRunShell;
 
-  const guarded = createGuardedRunner(config, 'os');
+  const baseGuarded = createGuardedRunner(config, 'os');
+  const guarded: typeof baseGuarded = (tool, opts, fn) =>
+    baseGuarded(tool, { desktopGate: deps.desktopGate, ...opts }, fn);
 
   // -------------------------------------------------------------------------
   // Layer 1 App Lifecycle & Window Layout

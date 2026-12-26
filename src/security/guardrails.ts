@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { AppConfig } from '../config.js';
-import { errorResult } from '../tools/tool-result.js';
+import type { AppConfig, DesktopGatePolicy } from '../config.js';
+import { errorResult, extractStructuredErrorDetails } from '../tools/tool-result.js';
 import {
   isPathEqualOrUnder,
   normalizeWinPathForCompare,
@@ -22,6 +22,11 @@ import {
   appendExchangeEntry,
   type AuditCategory,
 } from './audit-log.js';
+import {
+  runWithDesktopGateLease,
+  shouldGateDesktopTool,
+  type DesktopGateController,
+} from './desktop-gate.js';
 
 const log = createLogger('guardrails');
 
@@ -466,6 +471,7 @@ export interface AuditedToolContext {
   workingDir?: string;
   requestDetails?: Record<string, unknown>;
   summary?: Record<string, unknown>;
+  desktopGate?: DesktopGateController;
 }
 
 function extractResultTelemetry(result: CallToolResult): {
@@ -529,6 +535,11 @@ export async function runGuardedTool(
     agyAdminClientIds?: string[];
     allowLocalUnauthenticated?: boolean;
     auditFailClosed?: boolean;
+    desktopGatePolicy?: DesktopGatePolicy;
+    desktopIdleTimeoutMs?: number;
+    desktopConsentCountdownMs?: number;
+    desktopTakeoverDeltaUnits?: number;
+    desktopGateOverlay?: boolean;
   },
   ctx: AuditedToolContext,
   fn: (caller: CallerAccessContext) => Promise<CallToolResult>
@@ -583,8 +594,50 @@ export async function runGuardedTool(
       assertAutomationNotPaused(config, `${ctx.tool}${ctx.action ? ` (${ctx.action})` : ''}`);
     }
 
-    const result = await fn(caller);
+    const gatePolicy: DesktopGatePolicy = config.desktopGatePolicy ?? 'balanced';
+    const shouldGate =
+      Boolean(ctx.desktopGate) &&
+      shouldGateDesktopTool(gatePolicy, {
+        tool: ctx.tool,
+        category: ctx.category,
+        action: ctx.action,
+        mutating: isMutating,
+      });
+
+    let result: CallToolResult;
+    if (shouldGate && ctx.desktopGate) {
+      const lease = await ctx.desktopGate.acquire({
+        tool: ctx.tool,
+        action: ctx.action,
+        policy: gatePolicy,
+        idleTimeoutMs: config.desktopIdleTimeoutMs ?? 10_000,
+        consentCountdownMs:
+          config.desktopConsentCountdownMs ??
+          (gatePolicy === 'strict' ? 10_000 : gatePolicy === 'balanced' ? 3_000 : 0),
+        takeoverDeltaUnits: config.desktopTakeoverDeltaUnits ?? 500,
+        overlay: config.desktopGateOverlay ?? true,
+      });
+      try {
+        result = await runWithDesktopGateLease(lease, () => fn(caller));
+      } finally {
+        await lease.release().catch((releaseErr) => {
+          log.debug('Failed releasing desktop gate lease', { tool: ctx.tool, err: releaseErr });
+        });
+      }
+    } else {
+      result = await fn(caller);
+    }
+
     const isErr = Boolean(result.isError);
+    const resultCode =
+      isErr &&
+      result.structuredContent &&
+      typeof result.structuredContent === 'object' &&
+      !Array.isArray(result.structuredContent) &&
+      typeof (result.structuredContent as Record<string, unknown>).code === 'string'
+        ? String((result.structuredContent as Record<string, unknown>).code)
+        : undefined;
+    const resultBlocked = resultCode === 'USER_CONTROL' || resultCode === 'CONTROL_DENIED';
     const extracted = extractResultTelemetry(result);
     const finalAccount = extracted.account ?? ctx.account;
     const finalEmail = extracted.authEmail ?? ctx.authEmail;
@@ -599,7 +652,7 @@ export async function runGuardedTool(
     if (config.auditLogDir) {
       try {
         await appendAuditEntry(config.auditLogDir, {
-          ...buildBaseAudit(isErr ? 'error' : 'ok'),
+          ...buildBaseAudit(resultBlocked ? 'blocked' : isErr ? 'error' : 'ok'),
           ...(finalAccount ? { account: finalAccount } : {}),
           ...(finalEmail ? { authEmail: finalEmail } : {}),
           ...(finalSession ? { sessionId: finalSession } : {}),
@@ -617,14 +670,39 @@ export async function runGuardedTool(
           );
         }
       }
+      if (resultBlocked) {
+        try {
+          await appendExchangeEntry(config.auditLogDir, {
+            direction: 'tool_blocked',
+            status: 'blocked',
+            ...(caller.clientId ? { clientId: caller.clientId } : {}),
+            ...(caller.label ? { clientLabel: caller.label } : {}),
+            clientRole: caller.role,
+            ...(finalAccount ? { account: finalAccount } : {}),
+            ...(finalDir ? { workingDir: finalDir } : {}),
+            tool: ctx.tool,
+            action: ctx.action,
+            error: errText,
+            metadata: redactObj({
+              ...(ctx.requestDetails ?? {}),
+              ...(resultCode ? { code: resultCode } : {}),
+            }),
+          });
+        } catch (exchangeErr) {
+          log.error('Failed to append blocked exchange audit entry', { tool: ctx.tool, err: exchangeErr });
+        }
+      }
     }
 
     return result;
   } catch (err) {
     const rawMessage = err instanceof Error ? err.message : String(err);
     const redactedMessage = String(redactSensitive(rawMessage));
+    const structuredErr = extractStructuredErrorDetails(err);
     const blocked =
-      /blocked|refusing|paused|confirm[:\s=]+true|disallowed|access denied|restricted|visible-only|actively leased/i.test(
+      structuredErr?.code === 'USER_CONTROL' ||
+      structuredErr?.code === 'CONTROL_DENIED' ||
+      /blocked|refusing|paused|confirm[:\s=]+true|disallowed|access denied|restricted|visible-only|actively leased|USER_CONTROL|CONTROL_DENIED/i.test(
         rawMessage
       );
     if (config.auditLogDir) {
@@ -637,6 +715,23 @@ export async function runGuardedTool(
           ...(ctx.pid !== undefined ? { pid: ctx.pid } : {}),
           ...(ctx.hwnd !== undefined ? { hwnd: ctx.hwnd } : {}),
           ...(ctx.workingDir ? { workingDir: ctx.workingDir } : {}),
+          ...(structuredErr
+            ? {
+                responseSummary: {
+                  code: structuredErr.code,
+                  ...(structuredErr.retryAfterMs !== undefined
+                    ? { retryAfterMs: structuredErr.retryAfterMs }
+                    : {}),
+                  ...(structuredErr.idleMs !== undefined ? { idleMs: structuredErr.idleMs } : {}),
+                  ...(structuredErr.stepIndex !== undefined
+                    ? { stepIndex: structuredErr.stepIndex }
+                    : {}),
+                  ...(structuredErr.completedSteps !== undefined
+                    ? { completedSteps: structuredErr.completedSteps }
+                    : {}),
+                },
+              }
+            : {}),
           error: redactedMessage.slice(0, 500),
         });
       } catch (auditErr) {
@@ -656,7 +751,10 @@ export async function runGuardedTool(
             tool: ctx.tool,
             action: ctx.action,
             error: redactedMessage.slice(0, 500),
-            metadata: redactObj(ctx.requestDetails),
+            metadata: redactObj({
+              ...(ctx.requestDetails ?? {}),
+              ...(structuredErr ? { code: structuredErr.code } : {}),
+            }),
           });
         } catch (exchangeErr) {
           log.error('Failed to append blocked exchange audit entry', { tool: ctx.tool, err: exchangeErr });

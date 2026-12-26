@@ -13,6 +13,11 @@ import { config as defaultConfig, type AppConfig } from './config.js';
 import { JobManager } from './jobs/manager.js';
 import { createAgyMcpServer } from './mcp-server.js';
 import {
+  NativeDesktopGateController,
+  type DesktopGateController,
+} from './security/desktop-gate.js';
+import { resolveGuiHelperBin } from './tools/gui-tools.js';
+import {
   applyCorsHeaders,
   extractHostnameFromHostHeader,
   firstHeaderValue,
@@ -40,6 +45,7 @@ export interface BridgeAppOptions {
   jobManager?: JobManager;
   rateLimit?: OAuthRouterOptions['rateLimit'];
   execAgyVersion?: () => Promise<string>;
+  desktopGate?: DesktopGateController;
 }
 
 export interface BridgeAppContext {
@@ -171,6 +177,11 @@ function extractSessionIdHeader(
 export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContext {
   const resolvedConfig = options.config ?? defaultConfig;
   const jobManager = options.jobManager ?? new JobManager({ config: resolvedConfig });
+  const desktopGate: DesktopGateController =
+    options.desktopGate ??
+    new NativeDesktopGateController({
+      resolveHelperBin: () => resolveGuiHelperBin(),
+    });
   const oauthProvider = createOAuthProvider(resolvedConfig);
   const oauthStore = oauthProvider.store;
   const providerInitPromise = oauthProvider.initialize().catch((err: unknown) => {
@@ -315,6 +326,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
       config: resolvedConfig,
       jobManager,
       execAgyVersion: options.execAgyVersion,
+      desktopGate,
     });
 
     const transport = new StreamableHTTPServerTransport({
@@ -423,6 +435,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
         })
       );
 
+      await desktopGate.shutdown().catch(() => {});
       await jobManager.cancelAll();
       await providerInitPromise;
     })();
