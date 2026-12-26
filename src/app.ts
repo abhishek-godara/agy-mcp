@@ -228,6 +228,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
         publicBaseUrl: resolvedConfig.publicBaseUrl,
         dataDir: resolvedConfig.dataDir,
         auditLogDir: resolvedConfig.auditLogDir,
+        geminiHomeDir: resolvedConfig.geminiHomeDir,
         osBlockedPaths: resolvedConfig.osBlockedPaths,
         allowedTunnelHosts: resolvedConfig.allowedTunnelHosts,
         trustedProxyIps: resolvedConfig.trustedProxyIps,

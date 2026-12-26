@@ -9,11 +9,31 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export interface ConsentFormValues {
+  clientLabel?: string;
+  accessRole?: 'admin' | 'restricted' | '';
+  allowedFolders?: string;
+  assignedAccount?: string;
+  allowedAccounts?: string;
+}
+
 export function renderConsentPage(params: {
   session: PendingConsentSession;
   errorMessage?: string;
+  formValues?: ConsentFormValues;
+  remainingAttempts?: number;
+  maxAttempts?: number;
 }): string {
-  const { session, errorMessage } = params;
+  const { session, errorMessage, formValues, remainingAttempts, maxAttempts = 5 } = params;
+  const selectedRole: 'admin' | 'restricted' | '' =
+    formValues?.accessRole === 'admin' || formValues?.accessRole === 'restricted'
+      ? formValues.accessRole
+      : '';
+  const clientLabelValue = escapeHtml(formValues?.clientLabel ?? '');
+  const allowedFoldersValue = escapeHtml(formValues?.allowedFolders ?? '');
+  const assignedAccountValue = escapeHtml(formValues?.assignedAccount ?? '');
+  const allowedAccountsValue = escapeHtml(formValues?.allowedAccounts ?? '');
+
   const scopeItems =
     session.scopes.length > 0
       ? session.scopes
@@ -21,8 +41,12 @@ export function renderConsentPage(params: {
           .join(' ')
       : '<span class="scope-pill scope-default">default access</span>';
 
+  const attemptsSuffix =
+    remainingAttempts !== undefined
+      ? ` (${remainingAttempts} ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining out of ${maxAttempts}.)`
+      : '';
   const errorBanner = errorMessage
-    ? `<div class="error-banner" role="alert">${escapeHtml(errorMessage)}</div>`
+    ? `<div class="error-banner" role="alert">${escapeHtml(errorMessage)}${escapeHtml(attemptsSuffix)}</div>`
     : '';
 
   const resourceRow = session.resource
@@ -211,6 +235,7 @@ export function renderConsentPage(params: {
           name="client_label"
           type="text"
           maxlength="80"
+          value="${clientLabelValue}"
           placeholder="e.g. Main Admin, Account-2, ProjectA"
         />
       </div>
@@ -221,9 +246,9 @@ export function renderConsentPage(params: {
           name="access_role"
           style="width:100%;padding:0.65rem 0.8rem;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--text);font-size:0.95rem;"
         >
-          <option value="">Use server default / assign via Main Admin later</option>
-          <option value="admin">Main Admin (full access across workspace and OS controls)</option>
-          <option value="restricted">Restricted (only assigned project folders + visible CLI)</option>
+          <option value=""${selectedRole === '' ? ' selected' : ''}>Use server default / assign via Main Admin later</option>
+          <option value="admin"${selectedRole === 'admin' ? ' selected' : ''}>Main Admin (full access across workspace and OS controls)</option>
+          <option value="restricted"${selectedRole === 'restricted' ? ' selected' : ''}>Restricted (only assigned project folders + visible CLI)</option>
         </select>
       </div>
       <div class="field">
@@ -232,7 +257,8 @@ export function renderConsentPage(params: {
           id="allowed_folders"
           name="allowed_folders"
           type="text"
-          maxlength="1000"
+          maxlength="2000"
+          value="${allowedFoldersValue}"
           placeholder="e.g. D:\\ProjectA; D:\\ProjectB"
         />
       </div>
@@ -243,6 +269,7 @@ export function renderConsentPage(params: {
           name="assigned_account"
           type="text"
           maxlength="48"
+          value="${assignedAccountValue}"
           placeholder="auto, primary, agy2..agy8"
         />
       </div>
@@ -253,6 +280,7 @@ export function renderConsentPage(params: {
           name="allowed_accounts"
           type="text"
           maxlength="400"
+          value="${allowedAccountsValue}"
           placeholder="Leave blank for all lane accounts, or list allowed slots"
         />
       </div>

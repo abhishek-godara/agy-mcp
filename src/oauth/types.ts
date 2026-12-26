@@ -200,6 +200,7 @@ export interface OAuthRouterOptions {
     publicBaseUrl: string;
     dataDir?: string;
     auditLogDir?: string;
+    geminiHomeDir?: string;
     osBlockedPaths?: string[];
     allowedTunnelHosts?: string[];
     trustedProxyIps?: string[];

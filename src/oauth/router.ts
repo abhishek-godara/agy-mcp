@@ -19,9 +19,12 @@ import {
 import '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { OAuthTokenRevocationRequestSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
 import {
+  loadAccessPolicy,
+  normalizePolicyFolderList,
   parseAccountsInputString,
   parseFoldersInputString,
   upsertClientAccessRule,
+  type ClientAccessRole,
 } from '../security/access-policy.js';
 import {
   applyCorsHeaders,
@@ -34,7 +37,11 @@ import {
 } from '../http/security-middleware.js';
 import { appendAuditEntry, appendExchangeEntry } from '../security/audit-log.js';
 import { createLogger } from '../utils/logger.js';
-import { renderConsentErrorPage, renderConsentPage } from './consent-views.js';
+import {
+  renderConsentErrorPage,
+  renderConsentPage,
+  type ConsentFormValues,
+} from './consent-views.js';
 import {
   ApprovalSecretError,
   ConsentSessionError,
@@ -940,6 +947,128 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
       return;
     }
 
+    const formValues: ConsentFormValues = {
+      clientLabel: body.client_label ?? '',
+      accessRole: body.access_role ?? '',
+      allowedFolders: body.allowed_folders ?? '',
+      assignedAccount: body.assigned_account ?? '',
+      allowedAccounts: body.allowed_accounts ?? '',
+    };
+
+    const policyPathConfig = config?.dataDir
+      ? {
+          dataDir: config.dataDir,
+          osBlockedPaths: config.osBlockedPaths ?? [],
+          ...(config.auditLogDir ? { auditLogDir: config.auditLogDir } : {}),
+          ...(config.geminiHomeDir ? { geminiHomeDir: config.geminiHomeDir } : {}),
+        }
+      : undefined;
+
+    const sendRetryConsentPage = async (opts: {
+      status: number;
+      errorMessage: string;
+      fallbackTitle: string;
+      failedAttempts: number;
+      remainingAttempts?: number;
+    }): Promise<void> => {
+      const retryClient = await provider.clientsStore.getClient(existingSession.clientId);
+      if (retryClient) {
+        const retrySession = provider.createConsentSession({
+          client: retryClient,
+          redirectUri: existingSession.redirectUri,
+          redirectUriExplicit: existingSession.redirectUriExplicit,
+          codeChallenge: existingSession.codeChallenge,
+          scopes: existingSession.scopes,
+          state: existingSession.state,
+          resource: existingSession.resource,
+          failedAttempts: opts.failedAttempts,
+        });
+        res
+          .status(opts.status)
+          .type('html')
+          .send(
+            renderConsentPage({
+              session: retrySession,
+              errorMessage: opts.errorMessage,
+              formValues,
+              ...(opts.remainingAttempts !== undefined
+                ? {
+                    remainingAttempts: opts.remainingAttempts,
+                    maxAttempts: MAX_APPROVAL_FAILURES,
+                  }
+                : {}),
+            })
+          );
+        return;
+      }
+      res
+        .status(opts.status)
+        .type('html')
+        .send(renderConsentErrorPage(opts.fallbackTitle, opts.errorMessage));
+    };
+
+    const requestedRole = body.access_role ?? '';
+    const rawFolders = parseFoldersInputString(body.allowed_folders);
+    const accounts = parseAccountsInputString(body.allowed_accounts);
+    const trimmedLabel = body.client_label?.trim() || undefined;
+    const trimmedAssignedAccount = body.assigned_account?.trim() || undefined;
+    const hasMetadataInput = Boolean(trimmedLabel || trimmedAssignedAccount || accounts.length > 0);
+    const currentFailedAttempts = existingSession.failedAttempts ?? 0;
+
+    if (requestedRole === 'restricted' && rawFolders.length === 0) {
+      provider.denyConsentSession(body.csrf_token);
+      await sendRetryConsentPage({
+        status: 400,
+        errorMessage:
+          'Restricted access policy requires at least one valid project folder in Assigned Project Folders, or leave Folder Access Policy on the server default.',
+        fallbackTitle: 'Invalid Policy Configuration',
+        failedAttempts: currentFailedAttempts,
+      });
+      return;
+    }
+
+    if (requestedRole === '' && rawFolders.length > 0) {
+      provider.denyConsentSession(body.csrf_token);
+      await sendRetryConsentPage({
+        status: 400,
+        errorMessage:
+          'Assigned Project Folders require selecting the Restricted folder access policy, or clear Assigned Project Folders to use the server default.',
+        fallbackTitle: 'Invalid Policy Configuration',
+        failedAttempts: currentFailedAttempts,
+      });
+      return;
+    }
+
+    let validatedFolders: string[] | undefined;
+    if (rawFolders.length > 0 && policyPathConfig) {
+      try {
+        validatedFolders = normalizePolicyFolderList(rawFolders, policyPathConfig);
+      } catch (folderErr) {
+        provider.denyConsentSession(body.csrf_token);
+        await sendRetryConsentPage({
+          status: 400,
+          errorMessage:
+            folderErr instanceof Error
+              ? folderErr.message
+              : 'One or more Assigned Project Folders are invalid or blocked.',
+          fallbackTitle: 'Invalid Policy Configuration',
+          failedAttempts: currentFailedAttempts,
+        });
+        return;
+      }
+      if (requestedRole === 'restricted' && validatedFolders.length === 0) {
+        provider.denyConsentSession(body.csrf_token);
+        await sendRetryConsentPage({
+          status: 400,
+          errorMessage:
+            'Restricted access policy requires at least one valid project folder in Assigned Project Folders.',
+          fallbackTitle: 'Invalid Policy Configuration',
+          failedAttempts: currentFailedAttempts,
+        });
+        return;
+      }
+    }
+
     try {
       const approved = await provider.approveConsentSession({
         csrfToken: body.csrf_token,
@@ -952,71 +1081,69 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         resource: body.resource,
       });
 
-      const hasPolicyInput = Boolean(
-        (body.access_role && body.access_role.length > 0) ||
-          (body.allowed_folders && body.allowed_folders.trim().length > 0) ||
-          (body.client_label && body.client_label.trim().length > 0) ||
-          (body.assigned_account && body.assigned_account.trim().length > 0) ||
-          (body.allowed_accounts && body.allowed_accounts.trim().length > 0)
-      );
-      if (hasPolicyInput && config?.dataDir) {
-        const folders = parseFoldersInputString(body.allowed_folders);
-        const accounts = parseAccountsInputString(body.allowed_accounts);
-        const role = body.access_role === 'admin' ? 'admin' : 'restricted';
+      if (policyPathConfig) {
         const effectiveClientId = body.client_id ?? existingSession.clientId;
-        await upsertClientAccessRule({
-          config: {
-            dataDir: config.dataDir,
-            osBlockedPaths: config.osBlockedPaths ?? [],
-          },
-          clientId: effectiveClientId,
-          role,
-          ...(body.client_label?.trim() ? { label: body.client_label.trim() } : {}),
-          ...(body.allowed_folders !== undefined ? { allowedFolders: folders } : {}),
-          ...(body.allowed_accounts !== undefined ? { allowedAccounts: accounts } : {}),
-          ...(body.assigned_account?.trim()
-            ? { assignedAccount: body.assigned_account.trim() }
-            : {}),
-        });
-        if (config.auditLogDir) {
-          try {
-            await appendAuditEntry(config.auditLogDir, {
-              tool: 'oauth_authorize',
-              category: 'access',
-              action: 'approve_client_policy',
-              status: 'ok',
-              durationMs: 0,
-              clientId: effectiveClientId,
-              ...(body.client_label?.trim() ? { clientLabel: body.client_label.trim() } : {}),
-              clientRole: role,
-              summary: {
-                allowedFolders: folders,
-                allowedAccounts: accounts.length > 0 ? accounts : undefined,
-                assignedAccount: body.assigned_account?.trim() || undefined,
-              },
-            });
-            await appendExchangeEntry(config.auditLogDir, {
-              direction: 'access_control',
-              status: 'ok',
-              clientId: effectiveClientId,
-              ...(body.client_label?.trim() ? { clientLabel: body.client_label.trim() } : {}),
-              clientRole: role,
-              tool: 'oauth_authorize',
-              action: 'grant_oauth_policy',
-              metadata: {
-                allowedFolders: folders,
-                allowedAccounts: accounts.length > 0 ? accounts : undefined,
-                assignedAccount: body.assigned_account?.trim() || undefined,
-              },
-            });
-          } catch (auditErr) {
-            log.warn('Failed to write OAuth policy audit entry', { err: auditErr });
-            if (config.auditFailClosed) {
-              res
-                .status(503)
-                .type('html')
-                .send(renderConsentErrorPage('Audit Unavailable', 'Unable to record security audit log entry.'));
-              return;
+        let resolvedRole: ClientAccessRole | undefined;
+        if (requestedRole === 'admin' || requestedRole === 'restricted') {
+          resolvedRole = requestedRole;
+        } else if (hasMetadataInput) {
+          const existingPolicy = await loadAccessPolicy(policyPathConfig.dataDir, policyPathConfig);
+          const existingRule = existingPolicy.clients[effectiveClientId];
+          if (existingRule) {
+            resolvedRole = existingRule.role;
+          }
+        }
+
+        if (resolvedRole) {
+          await upsertClientAccessRule({
+            config: policyPathConfig,
+            clientId: effectiveClientId,
+            role: resolvedRole,
+            ...(trimmedLabel ? { label: trimmedLabel } : {}),
+            ...(validatedFolders !== undefined ? { allowedFolders: validatedFolders } : {}),
+            ...(accounts.length > 0 ? { allowedAccounts: accounts } : {}),
+            ...(trimmedAssignedAccount ? { assignedAccount: trimmedAssignedAccount } : {}),
+          });
+          if (config.auditLogDir) {
+            try {
+              await appendAuditEntry(config.auditLogDir, {
+                tool: 'oauth_authorize',
+                category: 'access',
+                action: 'approve_client_policy',
+                status: 'ok',
+                durationMs: 0,
+                clientId: effectiveClientId,
+                ...(trimmedLabel ? { clientLabel: trimmedLabel } : {}),
+                clientRole: resolvedRole,
+                summary: {
+                  allowedFolders: validatedFolders ?? [],
+                  allowedAccounts: accounts.length > 0 ? accounts : undefined,
+                  assignedAccount: trimmedAssignedAccount,
+                },
+              });
+              await appendExchangeEntry(config.auditLogDir, {
+                direction: 'access_control',
+                status: 'ok',
+                clientId: effectiveClientId,
+                ...(trimmedLabel ? { clientLabel: trimmedLabel } : {}),
+                clientRole: resolvedRole,
+                tool: 'oauth_authorize',
+                action: 'grant_oauth_policy',
+                metadata: {
+                  allowedFolders: validatedFolders ?? [],
+                  allowedAccounts: accounts.length > 0 ? accounts : undefined,
+                  assignedAccount: trimmedAssignedAccount,
+                },
+              });
+            } catch (auditErr) {
+              log.warn('Failed to write OAuth policy audit entry', { err: auditErr });
+              if (config.auditFailClosed) {
+                res
+                  .status(503)
+                  .type('html')
+                  .send(renderConsentErrorPage('Audit Unavailable', 'Unable to record security audit log entry.'));
+                return;
+              }
             }
           }
         }
@@ -1037,7 +1164,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             .send(renderConsentErrorPage('Server Configuration Error', err.message));
           return;
         }
-        const failedAttempts = (existingSession.failedAttempts ?? 0) + 1;
+        const failedAttempts = currentFailedAttempts + 1;
         const cooldownHit = recordFailedApprovalAttempt(req);
         await emitOAuthAudit({
           action: 'approval_secret_failed',
@@ -1057,33 +1184,14 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
             );
           return;
         }
-        const retryClient = await provider.clientsStore.getClient(existingSession.clientId);
-        if (retryClient) {
-          const retrySession = provider.createConsentSession({
-            client: retryClient,
-            redirectUri: existingSession.redirectUri,
-            redirectUriExplicit: existingSession.redirectUriExplicit,
-            codeChallenge: existingSession.codeChallenge,
-            scopes: existingSession.scopes,
-            state: existingSession.state,
-            resource: existingSession.resource,
-            failedAttempts,
-          });
-          res
-            .status(403)
-            .type('html')
-            .send(
-              renderConsentPage({
-                session: retrySession,
-                errorMessage: 'Invalid approval passphrase. Authorization was not granted.',
-              })
-            );
-          return;
-        }
-        res
-          .status(403)
-          .type('html')
-          .send(renderConsentErrorPage('Authorization Denied', err.message));
+        const remainingAttempts = MAX_APPROVAL_FAILURES - failedAttempts;
+        await sendRetryConsentPage({
+          status: 403,
+          errorMessage: 'Invalid approval passphrase. Authorization was not granted.',
+          fallbackTitle: 'Authorization Denied',
+          failedAttempts,
+          remainingAttempts,
+        });
         return;
       }
 
