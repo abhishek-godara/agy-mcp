@@ -15,6 +15,7 @@ import { loadConfig } from '../src/config.js';
 import { AgyOAuthProvider, createOAuthProvider } from '../src/oauth/provider.js';
 import { createOAuthRouter, requireMcpAuth } from '../src/oauth/router.js';
 import type { OAuthProviderOptions } from '../src/oauth/types.js';
+import { loadAccessPolicy, saveAccessPolicy } from '../src/security/access-policy.js';
 
 function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
@@ -35,7 +36,15 @@ function extractCsrfToken(html: string): string {
 
 function buildTestApp(
   provider: AgyOAuthProvider,
-  options?: { requiredScopes?: string[]; rateLimit?: false; allowedTunnelHosts?: string[] }
+  options?: {
+    requiredScopes?: string[];
+    rateLimit?: false;
+    allowedTunnelHosts?: string[];
+    dataDir?: string;
+    osBlockedPaths?: string[];
+    auditLogDir?: string;
+    geminiHomeDir?: string;
+  }
 ): Express {
   const app = express();
   app.use(
@@ -44,6 +53,10 @@ function buildTestApp(
       config: {
         publicBaseUrl: provider.publicBaseUrl,
         ...(options?.allowedTunnelHosts ? { allowedTunnelHosts: options.allowedTunnelHosts } : {}),
+        ...(options?.dataDir ? { dataDir: options.dataDir } : {}),
+        ...(options?.osBlockedPaths ? { osBlockedPaths: options.osBlockedPaths } : {}),
+        ...(options?.auditLogDir ? { auditLogDir: options.auditLogDir } : {}),
+        ...(options?.geminiHomeDir ? { geminiHomeDir: options.geminiHomeDir } : {}),
       },
       rateLimit: options?.rateLimit ?? false,
     })
@@ -886,6 +899,442 @@ describe('OAuth 2.1 + PKCE Server', () => {
       const loc = new URL(denyRes.headers.location);
       expect(loc.searchParams.get('error')).toBe('access_denied');
       expect(loc.searchParams.get('state')).toBe('deny-state');
+    });
+
+    it('approves default-role metadata entry without creating a restricted rule with empty allowedFolders', async () => {
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, { dataDir: tempDir });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Label Only Client',
+          redirect_uris: ['http://127.0.0.1:4601/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      expect(regRes.status).toBe(201);
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4601/cb';
+      const { codeChallenge } = createPkcePair();
+
+      const consentRes = await request(app).get(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+          state: 'meta-default',
+        }).toString()}`
+      );
+      expect(consentRes.status).toBe(200);
+      expect(consentRes.text).toContain('id="allowed_folders"');
+      expect(consentRes.text).toContain('maxlength="2000"');
+      const csrf = extractCsrfToken(consentRes.text);
+
+      const approveRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          state: 'meta-default',
+          approval_secret: approvalSecret,
+          client_label: 'Friendly Client',
+          access_role: '',
+          allowed_folders: '',
+          assigned_account: '',
+          allowed_accounts: '',
+          decision: 'approve',
+        });
+      expect(approveRes.status).toBe(302);
+      expect(new URL(approveRes.headers.location).searchParams.get('code')).toBeTruthy();
+
+      const policy = await loadAccessPolicy(tempDir);
+      expect(policy.clients[clientId]).toBeUndefined();
+    });
+
+    it('preserves existing restricted rule when re-authorizing with default access_role and updated metadata', async () => {
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, { dataDir: tempDir });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Existing Restricted Client',
+          redirect_uris: ['http://127.0.0.1:4602/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4602/cb';
+      const { codeChallenge } = createPkcePair();
+
+      const nowIso = new Date().toISOString();
+      await saveAccessPolicy(tempDir, {
+        defaultPolicy: 'first_admin_restrict_others',
+        clients: {
+          [clientId]: {
+            clientId,
+            label: 'Old Label',
+            role: 'restricted',
+            allowedFolders: [],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        },
+      });
+
+      const consentRes = await request(app).get(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+        }).toString()}`
+      );
+      const csrf = extractCsrfToken(consentRes.text);
+
+      const approveRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          approval_secret: approvalSecret,
+          client_label: 'Updated Label',
+          access_role: '',
+          allowed_folders: '',
+          decision: 'approve',
+        });
+      expect(approveRes.status).toBe(302);
+
+      const policy = await loadAccessPolicy(tempDir);
+      expect(policy.clients[clientId]?.role).toBe('restricted');
+      expect(policy.clients[clientId]?.label).toBe('Updated Label');
+    });
+
+    it('pre-validates role/folder consistency and invalid or blocked paths with HTTP 400, preserving form state without consuming passphrase attempts', async () => {
+      const auditLogDir = path.join(tempDir, 'custom-audit-logs');
+      const geminiHomeDir = path.join(tempDir, 'custom-gemini-home');
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, {
+        dataDir: tempDir,
+        auditLogDir,
+        geminiHomeDir,
+      });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Policy Validation Client',
+          redirect_uris: ['http://127.0.0.1:4603/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4603/cb';
+      const { codeChallenge } = createPkcePair();
+
+      const consentRes = await request(app).get(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+          state: 'validate-flow',
+        }).toString()}`
+      );
+      expect(consentRes.status).toBe(200);
+      const csrf1 = extractCsrfToken(consentRes.text);
+
+      // 1) Restricted role with empty allowed_folders -> 400 with inline guidance and preserved fields
+      const emptyRestrictedRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf1,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          state: 'validate-flow',
+          approval_secret: approvalSecret,
+          client_label: 'Project A Client',
+          access_role: 'restricted',
+          allowed_folders: '   ',
+          assigned_account: 'agy2',
+          allowed_accounts: 'agy2,agy3',
+          decision: 'approve',
+        });
+      expect(emptyRestrictedRes.status).toBe(400);
+      expect(emptyRestrictedRes.headers.location).toBeUndefined();
+      expect(emptyRestrictedRes.text).toContain('error-banner');
+      expect(emptyRestrictedRes.text).toContain('Restricted access policy requires');
+      expect(emptyRestrictedRes.text).toContain('value="Project A Client"');
+      expect(emptyRestrictedRes.text).toContain('<option value="restricted" selected>');
+      expect(emptyRestrictedRes.text).toContain('value="agy2"');
+      expect(emptyRestrictedRes.text).toContain('value="agy2,agy3"');
+      expect(emptyRestrictedRes.text).not.toContain(approvalSecret);
+
+      // Old CSRF token must be rotated (single-use)
+      const replay1 = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf1,
+          approval_secret: approvalSecret,
+          decision: 'approve',
+        });
+      expect(replay1.status).toBe(403);
+
+      const csrf2 = extractCsrfToken(emptyRestrictedRes.text);
+      expect(csrf2).not.toBe(csrf1);
+
+      // 2) allowed_folders provided while access_role is empty -> 400 with inline guidance
+      const defaultWithFolderRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf2,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          state: 'validate-flow',
+          approval_secret: approvalSecret,
+          client_label: 'Project A Client',
+          access_role: '',
+          allowed_folders: 'D:\\ProjectA',
+          decision: 'approve',
+        });
+      expect(defaultWithFolderRes.status).toBe(400);
+      expect(defaultWithFolderRes.text).toContain('Assigned Project Folders require selecting the Restricted');
+      expect(defaultWithFolderRes.text).toContain('value="D:\\ProjectA"');
+      expect(defaultWithFolderRes.text).not.toContain(approvalSecret);
+
+      const csrf3 = extractCsrfToken(defaultWithFolderRes.text);
+
+      // 3) Invalid / blocked path in allowed_folders -> 400 (NOT 500), no auth code minted, inputs preserved
+      const blockedPathRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf3,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          state: 'validate-flow',
+          approval_secret: approvalSecret,
+          client_label: 'Project A Client',
+          access_role: 'restricted',
+          allowed_folders: '\\\\evil-server\\share',
+          assigned_account: 'agy2',
+          allowed_accounts: 'agy2,agy3',
+          decision: 'approve',
+        });
+      expect(blockedPathRes.status).toBe(400);
+      expect(blockedPathRes.headers.location).toBeUndefined();
+      expect(blockedPathRes.text).toContain('error-banner');
+      expect(blockedPathRes.text).toContain('only local drive paths are allowed');
+      expect(blockedPathRes.text).toContain('value="Project A Client"');
+      expect(blockedPathRes.text).toContain('<option value="restricted" selected>');
+      expect(blockedPathRes.text).toContain('value="\\\\evil-server\\share"');
+      expect(blockedPathRes.text).not.toContain(approvalSecret);
+
+      let nextCsrf = extractCsrfToken(blockedPathRes.text);
+
+      // On Windows, also verify auditLogDir and geminiHomeDir from router config are blocked during consent
+      if (process.platform === 'win32') {
+        const auditDirBlocked = await request(app)
+          .post('/oauth/authorize')
+          .type('form')
+          .send({
+            csrf_token: nextCsrf,
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            state: 'validate-flow',
+            approval_secret: approvalSecret,
+            access_role: 'restricted',
+            allowed_folders: auditLogDir,
+            decision: 'approve',
+          });
+        expect(auditDirBlocked.status).toBe(400);
+        expect(auditDirBlocked.text).toContain('Blocked protected');
+        nextCsrf = extractCsrfToken(auditDirBlocked.text);
+
+        const geminiDirBlocked = await request(app)
+          .post('/oauth/authorize')
+          .type('form')
+          .send({
+            csrf_token: nextCsrf,
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            state: 'validate-flow',
+            approval_secret: approvalSecret,
+            access_role: 'restricted',
+            allowed_folders: geminiHomeDir,
+            decision: 'approve',
+          });
+        expect(geminiDirBlocked.status).toBe(400);
+        expect(geminiDirBlocked.text).toContain('Blocked protected');
+        nextCsrf = extractCsrfToken(geminiDirBlocked.text);
+      }
+
+      // 4) Policy validation errors must NOT have incremented failedAttempts:
+      // a wrong passphrase next must still report 4 attempts remaining out of 5.
+      const wrongPassAfter400 = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: nextCsrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          state: 'validate-flow',
+          approval_secret: 'wrong-pass',
+          client_label: 'Project A Client',
+          access_role: 'admin',
+          allowed_folders: '',
+          assigned_account: 'agy2',
+          allowed_accounts: 'agy2,agy3',
+          decision: 'approve',
+        });
+      expect(wrongPassAfter400.status).toBe(403);
+      expect(wrongPassAfter400.text).toContain('4 attempts remaining out of 5');
+
+      const finalCsrf = extractCsrfToken(wrongPassAfter400.text);
+
+      // 5) Immediate correction and approval succeeds with 302
+      const validFolder = path.join(tempDir, 'valid-project');
+      const retryBody =
+        process.platform === 'win32'
+          ? {
+              csrf_token: finalCsrf,
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_challenge: codeChallenge,
+              state: 'validate-flow',
+              approval_secret: approvalSecret,
+              client_label: 'Project A Client',
+              access_role: 'restricted',
+              allowed_folders: validFolder,
+              assigned_account: 'agy2',
+              allowed_accounts: 'agy2,agy3',
+              decision: 'approve',
+            }
+          : {
+              csrf_token: finalCsrf,
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_challenge: codeChallenge,
+              state: 'validate-flow',
+              approval_secret: approvalSecret,
+              client_label: 'Project A Client',
+              access_role: 'admin',
+              allowed_folders: '',
+              assigned_account: 'agy2',
+              allowed_accounts: 'agy2,agy3',
+              decision: 'approve',
+            };
+      const approveRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send(retryBody);
+      expect(approveRes.status).toBe(302);
+      const callback = new URL(approveRes.headers.location);
+      expect(callback.searchParams.get('code')).toBeTruthy();
+      expect(callback.searchParams.get('state')).toBe('validate-flow');
+
+      const policy = await loadAccessPolicy(tempDir);
+      expect(policy.clients[clientId]?.label).toBe('Project A Client');
+      expect(policy.clients[clientId]?.role).toBe(
+        process.platform === 'win32' ? 'restricted' : 'admin'
+      );
+    });
+
+    it('preserves escaped non-secret fields, clears approval_secret, and displays exact remaining attempts on passphrase retry', async () => {
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, { dataDir: tempDir });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Retry UX Client',
+          redirect_uris: ['http://127.0.0.1:4604/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4604/cb';
+      const { codeChallenge } = createPkcePair();
+
+      const consentRes = await request(app).get(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+        }).toString()}`
+      );
+      let csrf = extractCsrfToken(consentRes.text);
+
+      const xssLabel = 'Admin"><script>alert(1)</script>';
+      const badSecret = 'definitely-wrong-secret-xyz';
+
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        const res = await request(app)
+          .post('/oauth/authorize')
+          .type('form')
+          .send({
+            csrf_token: csrf,
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            approval_secret: badSecret,
+            client_label: xssLabel,
+            access_role: 'admin',
+            allowed_folders: '',
+            assigned_account: 'primary',
+            allowed_accounts: 'primary,agy2',
+            decision: 'approve',
+          });
+        expect(res.status).toBe(403);
+        const remaining = 5 - attempt;
+        const unit = remaining === 1 ? 'attempt' : 'attempts';
+        expect(res.text).toContain(`${remaining} ${unit} remaining out of 5`);
+        // Non-secret fields preserved and HTML-escaped
+        expect(res.text).not.toContain(xssLabel);
+        expect(res.text).toContain(
+          'value="Admin&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"'
+        );
+        expect(res.text).toContain('<option value="admin" selected>');
+        expect(res.text).toContain('value="primary"');
+        expect(res.text).toContain('value="primary,agy2"');
+        // Passphrase is never echoed back
+        expect(res.text).not.toContain(badSecret);
+
+        csrf = extractCsrfToken(res.text);
+      }
+
+      // 5th failed attempt hits MAX_APPROVAL_FAILURES and returns 429
+      const lockoutRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          approval_secret: badSecret,
+          decision: 'approve',
+        });
+      expect(lockoutRes.status).toBe(429);
+      expect(lockoutRes.text).toContain('Too Many Failed Attempts');
     });
   });
 
