@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,7 +33,9 @@ describe('Full Windows Control Tools & Guardrails', () => {
     execGuiHelper?: GuiHelperExecFn;
     execShell?: ShellExecFn;
   } = {}) {
-    const rootDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-win-test-'));
+    const rootDir = fs.realpathSync.native(
+      await fsPromises.mkdtemp(path.join(os.tmpdir(), 'agy-win-test-'))
+    );
     tempRoots.push(rootDir);
     const workspaceDir = path.join(rootDir, 'workspace');
     const dataDir = path.join(rootDir, 'data');
