@@ -311,7 +311,6 @@ export function parseGitWorktreePorcelain(rawOutput: string): WorktreeEntry[] {
 }
 
 function resolveWorktreeTargetPaths(
-  _projectPathInput: string,
   worktreePathInput: string,
   caller: CallerAccessContext,
   config: WorkspaceToolDeps['config'],
@@ -491,7 +490,6 @@ export function registerGitTools(
         );
         const safeBranch = assertSafeBranchName(branch);
         const worktreePath = resolveWorktreeTargetPaths(
-          projectPath,
           worktree_path,
           caller,
           config,
@@ -582,7 +580,6 @@ export function registerGitTools(
           config
         );
         const worktreePath = resolveWorktreeTargetPaths(
-          projectPath,
           worktree_path,
           caller,
           config,

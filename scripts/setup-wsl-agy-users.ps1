@@ -100,7 +100,6 @@ elseif ($hasExplicitCount) {
 else {
     $envFile = Join-Path $RepoRoot '.env'
     $detectedWslUsers = New-Object System.Collections.Generic.List[string]
-    $detectedSinglePrimary = $false
     if (Test-Path -LiteralPath $envFile) {
         $envLines = Get-Content -LiteralPath $envFile -Encoding UTF8
         $profileLine = $envLines | Where-Object { $_ -match '^\s*AGY_ACCOUNT_PROFILES\s*=' } | Select-Object -First 1
@@ -125,7 +124,6 @@ else {
                     $detectedWslUsers.Add($clean)
                 }
             }
-            if ($detectedWslUsers.Count -eq 0) { $detectedSinglePrimary = $true }
         }
         elseif ($wslLine -match '=(.+)$' -and -not [string]::IsNullOrWhiteSpace($Matches[1])) {
             foreach ($entry in ($Matches[1].Trim() -split '[,;\s]+')) {
@@ -137,10 +135,7 @@ else {
         }
         elseif ($countLine -match '=\s*(\d+)\s*$') {
             $envCount = [int]$Matches[1]
-            if ($envCount -le 1) {
-                $detectedSinglePrimary = $true
-            }
-            else {
+            if ($envCount -gt 1) {
                 for ($i = 2; $i -le $envCount; $i++) {
                     $detectedWslUsers.Add("agy$i")
                 }
@@ -151,10 +146,6 @@ else {
     if ($detectedWslUsers.Count -gt 0) {
         $Users = $detectedWslUsers.ToArray()
         $ProfileNames = @('primary') + $Users
-    }
-    elseif ($Status -and $detectedSinglePrimary) {
-        $Users = @()
-        $ProfileNames = @('primary')
     }
     elseif ($Status) {
         $Users = @()
