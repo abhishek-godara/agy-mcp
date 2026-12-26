@@ -79,6 +79,10 @@ export interface AppConfig {
   agyAdminClientIds: string[];
   agyTaskTimeoutMs: number;
   jobRingBufferLines: number;
+  shellSessionMaxConcurrent: number;
+  shellSessionRingBufferLines: number;
+  shellSessionMaxRetainedExited: number;
+  shellSessionIdleTimeoutMs: number;
   logLevel: LogLevel;
 }
 
@@ -338,6 +342,30 @@ const RawEnvSchema = z.object({
     .min(10, 'JOB_RING_BUFFER_LINES must be at least 10')
     .max(100_000, 'JOB_RING_BUFFER_LINES must not exceed 100000')
     .default(500),
+  SHELL_MAX_CONCURRENT_SESSIONS: z.coerce
+    .number()
+    .int('SHELL_MAX_CONCURRENT_SESSIONS must be an integer')
+    .min(1, 'SHELL_MAX_CONCURRENT_SESSIONS must be at least 1')
+    .max(64, 'SHELL_MAX_CONCURRENT_SESSIONS must not exceed 64')
+    .default(8),
+  SHELL_SESSION_RING_BUFFER_LINES: z.coerce
+    .number()
+    .int('SHELL_SESSION_RING_BUFFER_LINES must be an integer')
+    .min(10, 'SHELL_SESSION_RING_BUFFER_LINES must be at least 10')
+    .max(100_000, 'SHELL_SESSION_RING_BUFFER_LINES must not exceed 100000')
+    .default(1000),
+  SHELL_SESSION_MAX_RETAINED_EXITED: z.coerce
+    .number()
+    .int('SHELL_SESSION_MAX_RETAINED_EXITED must be an integer')
+    .min(1, 'SHELL_SESSION_MAX_RETAINED_EXITED must be at least 1')
+    .max(500, 'SHELL_SESSION_MAX_RETAINED_EXITED must not exceed 500')
+    .default(50),
+  SHELL_SESSION_IDLE_TIMEOUT_MS: z.coerce
+    .number()
+    .int('SHELL_SESSION_IDLE_TIMEOUT_MS must be an integer')
+    .min(5_000, 'SHELL_SESSION_IDLE_TIMEOUT_MS must be at least 5000 ms')
+    .max(86_400_000, 'SHELL_SESSION_IDLE_TIMEOUT_MS must not exceed 86400000 ms')
+    .default(1_800_000),
   LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
 });
 
@@ -972,6 +1000,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     agyAdminClientIds,
     agyTaskTimeoutMs: raw.AGY_TASK_TIMEOUT_MS,
     jobRingBufferLines: raw.JOB_RING_BUFFER_LINES,
+    shellSessionMaxConcurrent: raw.SHELL_MAX_CONCURRENT_SESSIONS,
+    shellSessionRingBufferLines: raw.SHELL_SESSION_RING_BUFFER_LINES,
+    shellSessionMaxRetainedExited: raw.SHELL_SESSION_MAX_RETAINED_EXITED,
+    shellSessionIdleTimeoutMs: raw.SHELL_SESSION_IDLE_TIMEOUT_MS,
     logLevel: raw.LOG_LEVEL,
   };
 }

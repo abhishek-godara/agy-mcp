@@ -79,10 +79,11 @@ const EXPECTED_TOOL_NAMES = [
   'agy_gui_open_and_prompt',
   'agy_gui_batch',
   'agy_gui_cdp',
-  // Full Windows OS, Filesystem, Lifecycle & Safety Guardrails (12)
+  // Full Windows OS, Filesystem, Lifecycle & Safety Guardrails (13)
   'win_app_launch',
   'win_window_manage',
   'win_shell_exec',
+  'win_shell_session',
   'win_process_list',
   'win_process_kill',
   'win_fs_list',
@@ -508,7 +509,7 @@ describe('Streamable HTTP MCP Bridge E2E', () => {
     const listToolsRes = await client.listTools();
     const actualNames = listToolsRes.tools.map((t) => t.name).sort();
     expect(actualNames).toEqual([...EXPECTED_TOOL_NAMES].sort());
-    expect(actualNames).toHaveLength(60);
+    expect(actualNames).toHaveLength(61);
     expect(client.getInstructions()).toContain('agy_cli_launch_terminal');
     expect(client.getInstructions()).toContain('agy_cli_pool');
     expect(client.getInstructions()).toContain('/model');
