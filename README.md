@@ -100,12 +100,14 @@ AGY_PROFILE_COUNT=1
 .\start-bridge.ps1
 ```
 
+By default, bare `.\start-bridge.ps1` runs locally on `http://127.0.0.1:3000/mcp` with no external tunnel binary required. For remote HTTPS access, pass `-Tailscale`, `-QuickTunnel`, or `-TunnelName <name>` (or set `TUNNEL_MODE` in `.env`).
+
 > [!TIP]
 > **Using CDP acceleration?** Launch Antigravity with remote debugging enabled via `.\launch-antigravity-cdp.ps1` for sub-10ms DOM inspection and prompt submission.
 
 ### 4. Connect your MCP client
 
-Point your Streamable HTTP MCP client (such as Gemini Web custom MCP connectors) to your HTTPS bridge endpoint (e.g. `https://<your-tunnel-host>/mcp`) and complete the OAuth 2.1 + PKCE consent prompt.
+Point your Streamable HTTP MCP client to your local bridge endpoint (`http://127.0.0.1:3000/mcp`) — or your HTTPS tunnel endpoint (e.g. `https://<your-tunnel-host>/mcp`) for remote clients such as Gemini Web — and complete the OAuth 2.1 + PKCE consent prompt.
 
 ---
 
