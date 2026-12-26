@@ -186,6 +186,29 @@ function createCorsAndMethodGuard(methods: string[]): RequestHandler {
   };
 }
 
+function acceptsHtml(req: Pick<Request, 'get'>): boolean {
+  const acceptHeader = req.get('accept');
+  if (!acceptHeader) {
+    return false;
+  }
+  for (const part of acceptHeader.split(',')) {
+    const segments = part.split(';').map((segment) => segment.trim().toLowerCase());
+    const mediaType = segments[0];
+    if (mediaType !== 'text/html') {
+      continue;
+    }
+    const qParam = segments.slice(1).find((segment) => segment.startsWith('q='));
+    if (qParam) {
+      const qValue = Number.parseFloat(qParam.slice(2));
+      if (Number.isNaN(qValue) || qValue <= 0) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function createSimpleRateLimiter(
   windowMs: number,
   maxRequests: number,
@@ -213,6 +236,28 @@ function createSimpleRateLimiter(
 
     existing.count += 1;
     if (existing.count > maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      if (acceptsHtml(req)) {
+        res
+          .status(429)
+          .type('html')
+          .send(
+            renderConsentErrorPage(
+              'Too Many Requests',
+              'You have made too many authorization requests in a short period.',
+              {
+                retryAfterSeconds,
+                errorCode: 'too_many_requests',
+                recoverySteps: [
+                  'Wait until the rate-limit cooldown finishes before trying again.',
+                  'Return to your MCP client and restart the OAuth authorization flow.',
+                ],
+              }
+            )
+          );
+        return;
+      }
       const err = new TooManyRequestsError('Too many requests; please retry later');
       res.status(429).json(err.toResponseObject());
       return;
@@ -580,25 +625,39 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
       ? undefined
       : createSimpleRateLimiter(60_000, 20, config);
 
+  const APPROVAL_COOLDOWN_MS = 15 * 60_000;
   const failedApprovalBuckets = new Map<string, { count: number; resetAt: number }>();
-  const recordFailedApprovalAttempt = (req: Request): boolean => {
+  const recordFailedApprovalAttempt = (
+    req: Request
+  ): { cooldownHit: boolean; retryAfterSeconds: number } => {
     const key = resolveClientIpKey(req, config);
     const now = Date.now();
     const existing = failedApprovalBuckets.get(key);
     if (!existing || existing.resetAt <= now) {
-      failedApprovalBuckets.set(key, { count: 1, resetAt: now + 15 * 60_000 });
-      return false;
+      const resetAt = now + APPROVAL_COOLDOWN_MS;
+      failedApprovalBuckets.set(key, { count: 1, resetAt });
+      return {
+        cooldownHit: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+      };
     }
     existing.count += 1;
-    return existing.count > 10;
+    return {
+      cooldownHit: existing.count > 10,
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
   };
-  const isApprovalCooldownExceeded = (req: Request): boolean => {
+  const getApprovalCooldownRemainingSeconds = (req: Request): number => {
     if (options.rateLimit === false) {
-      return false;
+      return 0;
     }
     const key = resolveClientIpKey(req, config);
     const existing = failedApprovalBuckets.get(key);
-    return Boolean(existing && existing.resetAt > Date.now() && existing.count > 10);
+    const now = Date.now();
+    if (!existing || existing.resetAt <= now || existing.count <= 10) {
+      return 0;
+    }
+    return Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
   };
 
   const emitOAuthAudit = async (entry: {
@@ -729,6 +788,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
           status: 'blocked',
           summary: { reason: 'client_quota_exceeded', message: err.message },
         });
+        res.setHeader('Retry-After', '60');
         res.status(429).json({
           error: 'too_many_requests',
           error_description: err.message,
@@ -813,6 +873,67 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         throw new InvalidRequestError('redirect_uri parameter is required');
       }
     } catch (err) {
+      if (acceptsHtml(req)) {
+        if (err instanceof OAuthError) {
+          log.warn('Rejected OAuth authorization request', {
+            error: err.errorCode,
+            message: err.message,
+          });
+          const status = err instanceof ServerError ? 500 : 400;
+          if (err instanceof InvalidClientError) {
+            res
+              .status(status)
+              .type('html')
+              .send(
+                renderConsentErrorPage(
+                  'Unknown MCP Client',
+                  'The requesting client ID is not registered with this AGY MCP server.',
+                  {
+                    errorCode: err.errorCode,
+                    recoverySteps: [
+                      'Remove and re-add the server in your MCP client so it registers a fresh client ID.',
+                      'If you use a static client, verify OAUTH_STATIC_CLIENT_ID in your server .env file.',
+                      'Start the OAuth sign-in flow again from your MCP client.',
+                    ],
+                  }
+                )
+              );
+            return;
+          }
+          res
+            .status(status)
+            .type('html')
+            .send(
+              renderConsentErrorPage('Invalid Authorization Request', err.message, {
+                errorCode: err.errorCode,
+                recoverySteps: [
+                  'Start the OAuth authorization flow directly from your MCP client instead of opening a copied or edited URL.',
+                  'Verify that your client callback URL matches its registered HTTPS or localhost redirect URI.',
+                  'If the issue persists, reconnect the server in your MCP client to re-register.',
+                ],
+              })
+            );
+          return;
+        }
+        log.error('Pre-redirect authorization error', { err });
+        res
+          .status(500)
+          .type('html')
+          .send(
+            renderConsentErrorPage(
+              'Authorization Request Failed',
+              'An unexpected server error occurred while validating this authorization request.',
+              {
+                errorCode: 'server_error',
+                recoverySteps: [
+                  'Check the AGY MCP server logs for details about the error.',
+                  'Return to your MCP client and restart the OAuth authorization flow.',
+                ],
+              }
+            )
+          );
+        return;
+      }
       handleOAuthRouteError(
         res,
         err,
@@ -886,17 +1007,40 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
       res
         .status(403)
         .type('html')
-        .send(renderConsentErrorPage('Forbidden', 'Cross-origin authorization submission rejected.'));
+        .send(
+          renderConsentErrorPage(
+            'Cross-Origin Request Blocked',
+            'Cross-origin authorization submission was rejected for security.',
+            {
+              errorCode: 'cross_origin_rejected',
+              recoverySteps: [
+                'Open the authorization link directly in your browser rather than submitting from another site.',
+                'Return to your MCP client and start a fresh OAuth authorization flow.',
+              ],
+            }
+          )
+        );
       return;
     }
-    if (isApprovalCooldownExceeded(req)) {
+    const cooldownRemainingSeconds = getApprovalCooldownRemainingSeconds(req);
+    if (cooldownRemainingSeconds > 0) {
+      res.setHeader('Retry-After', String(cooldownRemainingSeconds));
       res
         .status(429)
         .type('html')
         .send(
           renderConsentErrorPage(
-            'Too Many Attempts',
-            'Too many invalid approval attempts from this client address. Please wait before trying again.'
+            'Too Many Approval Attempts',
+            'Too many invalid approval passphrase attempts from this address. Approval is temporarily paused.',
+            {
+              retryAfterSeconds: cooldownRemainingSeconds,
+              errorCode: 'too_many_requests',
+              recoverySteps: [
+                'Wait until the cooldown finishes before trying again.',
+                'Verify your approval passphrase in your server .env file or data/oauth-approval-secret.txt.',
+                'Restart the OAuth authorization flow from your MCP client.',
+              ],
+            }
           )
         );
       return;
@@ -907,7 +1051,19 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
       res
         .status(400)
         .type('html')
-        .send(renderConsentErrorPage('Invalid Request', 'Missing required authorization form fields.'));
+        .send(
+          renderConsentErrorPage(
+            'Invalid Authorization Form',
+            'The submitted authorization form is missing required fields or contains invalid values.',
+            {
+              errorCode: 'invalid_request',
+              recoverySteps: [
+                'Return to your MCP client and start a fresh OAuth authorization request.',
+                'Submit the consent form again without altering hidden fields.',
+              ],
+            }
+          )
+        );
       return;
     }
 
@@ -920,7 +1076,14 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         .send(
           renderConsentErrorPage(
             'Authorization Session Expired',
-            'Your authorization form token is invalid or expired. Please restart the OAuth flow from your client.'
+            'This authorization session has expired (sessions last 10 minutes) or was already used.',
+            {
+              errorCode: 'session_expired',
+              recoverySteps: [
+                'Close this tab and return to your MCP client.',
+                'Restart the sign-in or connection flow to open a fresh authorization page.',
+              ],
+            }
           )
         );
       return;
@@ -932,7 +1095,19 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         res
           .status(403)
           .type('html')
-          .send(renderConsentErrorPage('Session Expired', 'Authorization session is no longer valid.'));
+          .send(
+            renderConsentErrorPage(
+              'Authorization Session Expired',
+              'This authorization session is no longer valid or was already completed.',
+              {
+                errorCode: 'session_expired',
+                recoverySteps: [
+                  'No access was granted to the requesting client.',
+                  'If you still want to connect, restart the OAuth flow from your MCP client.',
+                ],
+              }
+            )
+          );
         return;
       }
       const err = new AccessDeniedError('Authorization request was denied by the owner');
@@ -1015,7 +1190,20 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
               res
                 .status(503)
                 .type('html')
-                .send(renderConsentErrorPage('Audit Unavailable', 'Unable to record security audit log entry.'));
+                .send(
+                  renderConsentErrorPage(
+                    'Security Audit Log Unavailable',
+                    'Unable to record the required security audit log entry, so authorization was blocked.',
+                    {
+                      errorCode: 'audit_unavailable',
+                      recoverySteps: [
+                        'Check that the server audit log directory exists and is writable.',
+                        'Inspect the AGY MCP server logs for disk or permission errors.',
+                        'Restart authorization from your MCP client once the server issue is resolved.',
+                      ],
+                    }
+                  )
+                );
               return;
             }
           }
@@ -1034,11 +1222,24 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
           res
             .status(503)
             .type('html')
-            .send(renderConsentErrorPage('Server Configuration Error', err.message));
+            .send(
+              renderConsentErrorPage(
+                'Server Approval Passphrase Not Configured',
+                'The server does not have an approval passphrase configured and cannot approve clients.',
+                {
+                  errorCode: err.code,
+                  recoverySteps: [
+                    'Set OAUTH_APPROVAL_SECRET in your server .env file (or remove any empty override so the server generates data/oauth-approval-secret.txt).',
+                    'Restart the AGY MCP server.',
+                    'Start the OAuth authorization flow again from your MCP client.',
+                  ],
+                }
+              )
+            );
           return;
         }
         const failedAttempts = (existingSession.failedAttempts ?? 0) + 1;
-        const cooldownHit = recordFailedApprovalAttempt(req);
+        const { cooldownHit, retryAfterSeconds } = recordFailedApprovalAttempt(req);
         await emitOAuthAudit({
           action: 'approval_secret_failed',
           status: 'blocked',
@@ -1046,13 +1247,22 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
           summary: { failedAttempts, cooldownHit },
         });
         if (failedAttempts >= MAX_APPROVAL_FAILURES || (options.rateLimit !== false && cooldownHit)) {
+          res.setHeader('Retry-After', String(retryAfterSeconds));
           res
             .status(429)
             .type('html')
             .send(
               renderConsentErrorPage(
-                'Too Many Failed Attempts',
-                'Maximum invalid approval passphrase attempts exceeded. Please restart the OAuth authorization flow.'
+                'Too Many Failed Passphrase Attempts',
+                'Maximum invalid approval passphrase attempts exceeded for this session.',
+                {
+                  retryAfterSeconds,
+                  errorCode: 'too_many_requests',
+                  recoverySteps: [
+                    'Verify your approval passphrase in your server .env file or data/oauth-approval-secret.txt.',
+                    'Wait until the cooldown expires, then restart the OAuth authorization flow from your MCP client.',
+                  ],
+                }
               )
             );
           return;
@@ -1083,7 +1293,19 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         res
           .status(403)
           .type('html')
-          .send(renderConsentErrorPage('Authorization Denied', err.message));
+          .send(
+            renderConsentErrorPage(
+              'Authorization Denied',
+              'The approval passphrase was incorrect and the client registration is no longer available.',
+              {
+                errorCode: err.code,
+                recoverySteps: [
+                  'Verify your approval passphrase in your server .env file or data/oauth-approval-secret.txt.',
+                  'Reconnect from your MCP client to re-register and start a new authorization flow.',
+                ],
+              }
+            )
+          );
         return;
       }
 
@@ -1091,7 +1313,15 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
         res
           .status(err.status)
           .type('html')
-          .send(renderConsentErrorPage('Authorization Rejected', err.message));
+          .send(
+            renderConsentErrorPage('Authorization Session Mismatch', err.message, {
+              errorCode: 'consent_session_error',
+              recoverySteps: [
+                'Close any stale authorization tabs and return to your MCP client.',
+                'Start a fresh OAuth authorization flow and submit the newly opened consent page.',
+              ],
+            })
+          );
         return;
       }
 
@@ -1099,7 +1329,19 @@ export function createOAuthRouter(options: OAuthRouterOptions): Router {
       res
         .status(500)
         .type('html')
-        .send(renderConsentErrorPage('Internal Error', 'An unexpected error occurred.'));
+        .send(
+          renderConsentErrorPage(
+            'Unexpected Server Error',
+            'An unexpected error occurred while processing your authorization request.',
+            {
+              errorCode: 'server_error',
+              recoverySteps: [
+                'Check the AGY MCP server logs for details about the error.',
+                'Return to your MCP client and retry the authorization flow.',
+              ],
+            }
+          )
+        );
     }
   });
   router.use('/oauth/authorize', authorizeRouter);

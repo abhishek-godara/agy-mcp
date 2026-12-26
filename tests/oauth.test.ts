@@ -35,7 +35,12 @@ function extractCsrfToken(html: string): string {
 
 function buildTestApp(
   provider: AgyOAuthProvider,
-  options?: { requiredScopes?: string[]; rateLimit?: false; allowedTunnelHosts?: string[] }
+  options?: {
+    requiredScopes?: string[];
+    rateLimit?: false | { windowMs?: number; maxRequests?: number };
+    allowedTunnelHosts?: string[];
+    dataDir?: string;
+  }
 ): Express {
   const app = express();
   app.use(
@@ -43,6 +48,7 @@ function buildTestApp(
       provider,
       config: {
         publicBaseUrl: provider.publicBaseUrl,
+        ...(options?.dataDir ? { dataDir: options.dataDir } : {}),
         ...(options?.allowedTunnelHosts ? { allowedTunnelHosts: options.allowedTunnelHosts } : {}),
       },
       rateLimit: options?.rateLimit ?? false,
@@ -173,6 +179,7 @@ describe('OAuth 2.1 + PKCE Server', () => {
       oauthStaticClientId: overrides?.oauthStaticClientId,
       oauthStaticClientSecret: overrides?.oauthStaticClientSecret,
       staticRedirectUris: overrides?.staticRedirectUris,
+      maxDcrClients: overrides?.maxDcrClients,
       accessTokenTtlSeconds: overrides?.accessTokenTtlSeconds,
       refreshTokenTtlSeconds: overrides?.refreshTokenTtlSeconds,
       authCodeTtlSeconds: overrides?.authCodeTtlSeconds,
@@ -1399,6 +1406,331 @@ describe('OAuth 2.1 + PKCE Server', () => {
       // Method guards return 405
       const badMethod = await request(app).get('/oauth/token');
       expect(badMethod.status).toBe(405);
+    });
+  });
+
+  describe('Progressive Disclosure Consent & Actionable Error Pages', () => {
+    it('renders plain-language scopes, 10-minute expiry notice, passphrase guidance, and collapsed advanced disclosure without scripts', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-30T14:39:00Z'));
+
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, { dataDir: tempDir });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Claude Desktop',
+          redirect_uris: ['http://127.0.0.1:4321/callback'],
+          token_endpoint_auth_method: 'none',
+        });
+      expect(regRes.status).toBe(201);
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4321/callback';
+      const { codeChallenge } = createPkcePair();
+
+      const consentRes = await request(app)
+        .get(
+          `/oauth/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            code_challenge_method: 'S256',
+            scope: 'mcp:tools',
+          }).toString()}`
+        )
+        .set('Accept', 'text/html');
+
+      expect(consentRes.status).toBe(200);
+      expect(consentRes.headers['content-security-policy']).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+      );
+
+      // Plain-language scope description + secondary raw scope badge
+      expect(consentRes.text).toContain('Run Antigravity MCP tools on your local workspace');
+      expect(consentRes.text).toContain('mcp:tools');
+
+      // 10-minute expiration notice rendered server-side
+      expect(consentRes.text).toContain('This request expires in 10 minutes (at 14:49 UTC).');
+
+      // Passphrase helper text without raw OAUTH_APPROVAL_SECRET placeholder
+      expect(consentRes.text).not.toContain('Enter OAUTH_APPROVAL_SECRET');
+      expect(consentRes.text).toContain('Enter your server approval passphrase');
+      expect(consentRes.text).toContain('data/oauth-approval-secret.txt');
+
+      // Native collapsed <details> disclosure panel without jargon or client-side scripts
+      expect(consentRes.text).toContain('<details class="disclosure">');
+      expect(consentRes.text).toContain('Advanced access policy (optional)');
+      expect(consentRes.text).not.toContain('lane accounts');
+      expect(consentRes.text).not.toContain('visible CLI');
+      expect(consentRes.text).not.toContain('<script');
+
+      // All 5 optional policy field names remain intact
+      for (const fieldName of [
+        'client_label',
+        'access_role',
+        'allowed_folders',
+        'assigned_account',
+        'allowed_accounts',
+      ]) {
+        expect(consentRes.text).toContain(`name="${fieldName}"`);
+      }
+
+      // Submitting optional policy fields persists client access rules via upsertClientAccessRule
+      const csrf = extractCsrfToken(consentRes.text);
+      const approveRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          scope: 'mcp:tools',
+          approval_secret: approvalSecret,
+          client_label: 'Main Admin Desktop',
+          access_role: 'admin',
+          assigned_account: 'primary',
+          allowed_accounts: 'primary,agy2',
+          decision: 'approve',
+        });
+      expect(approveRes.status).toBe(302);
+      const policyRaw = await fsPromises.readFile(path.join(tempDir, 'access-policy.json'), 'utf8');
+      const policy = JSON.parse(policyRaw) as {
+        clients: Record<string, { role: string; label?: string; assignedAccount?: string; allowedAccounts?: string[] }>;
+      };
+      expect(policy.clients[clientId]).toMatchObject({
+        role: 'admin',
+        label: 'Main Admin Desktop',
+        assignedAccount: 'primary',
+        allowedAccounts: ['primary', 'agy2'],
+      });
+    });
+
+    it('negotiates HTML vs JSON on pre-redirect GET /oauth/authorize errors using Accept header', async () => {
+      const provider = createTestProvider({
+        oauthStaticClientId: 'static-neg',
+        oauthStaticClientSecret: 'secret-neg',
+        staticRedirectUris: ['https://allowed.example.com/cb'],
+      });
+      const app = buildTestApp(provider);
+      const { codeChallenge } = createPkcePair();
+
+      const badRedirectUrl = `/oauth/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: 'static-neg',
+        redirect_uri: 'https://wrong.example.com/cb',
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      }).toString()}`;
+
+      // Browser Accept: text/html receives styled HTML recovery page
+      const htmlRes = await request(app)
+        .get(badRedirectUrl)
+        .set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
+      expect(htmlRes.status).toBe(400);
+      expect(htmlRes.headers['content-type']).toContain('text/html');
+      expect(htmlRes.text).toContain('Invalid Authorization Request');
+      expect(htmlRes.text).toContain('How to recover');
+      expect(htmlRes.text).toContain('invalid_request');
+
+      // Unknown client with Accept: text/html receives tailored HTML recovery page
+      const unknownClientHtml = await request(app)
+        .get(
+          `/oauth/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: 'nonexistent-client',
+            redirect_uri: 'https://allowed.example.com/cb',
+            code_challenge: codeChallenge,
+            code_challenge_method: 'S256',
+          }).toString()}`
+        )
+        .set('Accept', 'text/html');
+      expect(unknownClientHtml.status).toBe(400);
+      expect(unknownClientHtml.headers['content-type']).toContain('text/html');
+      expect(unknownClientHtml.text).toContain('Unknown MCP Client');
+      expect(unknownClientHtml.text).toContain('How to recover');
+
+      // Omitting text/html or sending */* or text/html;q=0 continues to return JSON 400
+      for (const acceptHeader of [undefined, '*/*', 'application/json', 'text/html;q=0, application/json']) {
+        let req = request(app).get(badRedirectUrl);
+        if (acceptHeader !== undefined) {
+          req = req.set('Accept', acceptHeader);
+        }
+        const jsonRes = await req;
+        expect(jsonRes.status).toBe(400);
+        expect(jsonRes.headers['content-type']).toContain('application/json');
+        expect(jsonRes.body.error).toBe('invalid_request');
+      }
+    });
+
+    it('renders actionable recovery steps on POST /oauth/authorize errors and emits Retry-After on approval 429 paths', async () => {
+      const provider = createTestProvider();
+      const app = buildTestApp(provider, { rateLimit: { windowMs: 60_000, maxRequests: 100 } });
+
+      const regRes = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Retry Client',
+          redirect_uris: ['http://127.0.0.1:4399/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      const clientId = regRes.body.client_id as string;
+      const redirectUri = 'http://127.0.0.1:4399/cb';
+      const { codeChallenge } = createPkcePair();
+
+      // Missing required fields -> 400 HTML with recovery steps
+      const missingFieldsRes = await request(app).post('/oauth/authorize').type('form').send({});
+      expect(missingFieldsRes.status).toBe(400);
+      expect(missingFieldsRes.text).toContain('How to recover');
+
+      // Expired / unknown CSRF session -> 403 HTML with recovery steps
+      const expiredSessionRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({ csrf_token: 'nonexistent-token', decision: 'approve' });
+      expect(expiredSessionRes.status).toBe(403);
+      expect(expiredSessionRes.text).toContain('Authorization Session Expired');
+      expect(expiredSessionRes.text).toContain('How to recover');
+
+      // 5 failed passphrase attempts in one session -> 429 with Retry-After header and wait duration
+      const startConsent = async (): Promise<string> => {
+        const res = await request(app).get(
+          `/oauth/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            code_challenge_method: 'S256',
+          }).toString()}`
+        );
+        expect(res.status).toBe(200);
+        return extractCsrfToken(res.text);
+      };
+
+      let csrf = await startConsent();
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        const failRes = await request(app)
+          .post('/oauth/authorize')
+          .type('form')
+          .send({
+            csrf_token: csrf,
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            approval_secret: 'wrong-passphrase',
+            decision: 'approve',
+          });
+        expect(failRes.status).toBe(403);
+        csrf = extractCsrfToken(failRes.text);
+      }
+
+      const fifthFailRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: csrf,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          approval_secret: 'wrong-passphrase',
+          decision: 'approve',
+        });
+      expect(fifthFailRes.status).toBe(429);
+      const retryAfter1 = Number.parseInt(fifthFailRes.headers['retry-after'] ?? '', 10);
+      expect(retryAfter1).toBeGreaterThan(0);
+      expect(fifthFailRes.text).toContain('Too Many Failed Passphrase Attempts');
+      expect(fifthFailRes.text).toContain('Please wait');
+      expect(fifthFailRes.text).toContain('How to recover');
+
+      // Trigger IP-level cooldown (> 10 failed attempts across sessions) -> 429 with Retry-After on entry check
+      for (let sessionIdx = 0; sessionIdx < 2; sessionIdx += 1) {
+        let nextCsrf = await startConsent();
+        for (let i = 0; i < 4; i += 1) {
+          const r = await request(app)
+            .post('/oauth/authorize')
+            .type('form')
+            .send({
+              csrf_token: nextCsrf,
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_challenge: codeChallenge,
+              approval_secret: 'wrong-passphrase',
+              decision: 'approve',
+            });
+          if (r.status === 429) {
+            break;
+          }
+          nextCsrf = extractCsrfToken(r.text);
+        }
+      }
+
+      const cooldownBlockedRes = await request(app)
+        .post('/oauth/authorize')
+        .type('form')
+        .send({
+          csrf_token: 'any-token',
+          approval_secret: approvalSecret,
+          decision: 'approve',
+        });
+      expect(cooldownBlockedRes.status).toBe(429);
+      const retryAfter2 = Number.parseInt(cooldownBlockedRes.headers['retry-after'] ?? '', 10);
+      expect(retryAfter2).toBeGreaterThan(0);
+      expect(cooldownBlockedRes.text).toContain('Too Many Approval Attempts');
+      expect(cooldownBlockedRes.text).toContain('Please wait');
+    });
+
+    it('emits Retry-After on rate-limited and DCR-quota 429 responses and negotiates HTML for browsers', async () => {
+      const provider = createTestProvider({ maxDcrClients: 1 });
+      const app = buildTestApp(provider, { rateLimit: { windowMs: 30_000, maxRequests: 2 } });
+
+      // First DCR succeeds
+      const dcr1 = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Client 1',
+          redirect_uris: ['http://127.0.0.1:4401/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      expect(dcr1.status).toBe(201);
+
+      // Second DCR hits maxDcrClients=1 -> 429 with positive integer Retry-After
+      const dcr2 = await request(app)
+        .post('/oauth/register')
+        .send({
+          client_name: 'Client 2',
+          redirect_uris: ['http://127.0.0.1:4402/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      expect(dcr2.status).toBe(429);
+      expect(Number.parseInt(dcr2.headers['retry-after'] ?? '', 10)).toBeGreaterThan(0);
+      expect(dcr2.body.error).toBe('too_many_requests');
+
+      // Third request hits simple rate limiter -> JSON 429 + Retry-After for non-HTML client
+      const rateLimitJson = await request(app)
+        .post('/oauth/register')
+        .set('Accept', 'application/json')
+        .send({
+          client_name: 'Client 3',
+          redirect_uris: ['http://127.0.0.1:4403/cb'],
+          token_endpoint_auth_method: 'none',
+        });
+      expect(rateLimitJson.status).toBe(429);
+      expect(Number.parseInt(rateLimitJson.headers['retry-after'] ?? '', 10)).toBeGreaterThan(0);
+      expect(rateLimitJson.headers['content-type']).toContain('application/json');
+      expect(rateLimitJson.body.error).toBe('too_many_requests');
+
+      // Browser Accept: text/html on /oauth/authorize receives HTML 429 recovery page + Retry-After
+      const rateLimitHtml = await request(app)
+        .get('/oauth/authorize')
+        .set('Accept', 'text/html');
+      expect(rateLimitHtml.status).toBe(429);
+      expect(Number.parseInt(rateLimitHtml.headers['retry-after'] ?? '', 10)).toBeGreaterThan(0);
+      expect(rateLimitHtml.headers['content-type']).toContain('text/html');
+      expect(rateLimitHtml.text).toContain('Too Many Requests');
+      expect(rateLimitHtml.text).toContain('Please wait');
+      expect(rateLimitHtml.text).toContain('How to recover');
     });
   });
 });
