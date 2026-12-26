@@ -403,7 +403,7 @@ function globPatternToRegex(pattern: string): RegExp {
 export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps): void {
   const { config } = deps;
   const runHelper: GuiHelperExecFn =
-    deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
+    deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin, config.dataDir));
   const runShell: ShellExecFn = deps.execShell ?? defaultRunShell;
 
   const guarded = createGuardedRunner(config, 'os');

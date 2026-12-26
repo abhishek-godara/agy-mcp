@@ -3,14 +3,25 @@
   "version": "3.0.0",
   "description": "Remote MCP server bridging Google Antigravity CLI with OAuth 2.1",
   "license": "MIT",
-  "private": true,
+  "private": false,
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "agy-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "native/AgyGuiHelper.cs",
+    "scripts/build-gui-helper.mjs",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "build": "tsc && node scripts/build-gui-helper.mjs",
+    "prepublishOnly": "npm run build",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
