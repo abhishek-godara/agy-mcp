@@ -4,7 +4,11 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { AgyAccountProfile, AppConfig } from '../../config.js';
-import { buildInteractiveAgyArgs, validateAgyFlagValue } from '../../jobs/manager.js';
+import {
+  assertDirectoryExists,
+  buildInteractiveAgyArgs,
+  validateAgyFlagValue,
+} from '../../jobs/manager.js';
 import type { AgyEffortLevel } from '../../jobs/types.js';
 import {
   assertCallerAccountAllowed,
@@ -1368,29 +1372,13 @@ export function createCliLaunchOrFailoverExecutor(deps: LaunchOrchestratorDeps) 
       }
       const workingDir = assertCallerPathAllowed(callerAccess, effectiveWorkingDirInput, config);
 
-      let dirStat: fs.Stats;
-      try {
-        dirStat = await fsPromises.stat(workingDir);
-      } catch {
-        throw new Error(`Working directory does not exist: ${workingDir}`);
-      }
-      if (!dirStat.isDirectory()) {
-        throw new Error(`working_dir is not a directory: ${workingDir}`);
-      }
+      await assertDirectoryExists(workingDir, 'Working directory', 'working_dir');
 
       const addDirs: string[] = [];
       if (args.add_dirs && args.add_dirs.length > 0) {
         for (const rawExtra of args.add_dirs) {
           const resolvedExtra = assertCallerPathAllowed(callerAccess, rawExtra, config);
-          let extraStat: fs.Stats;
-          try {
-            extraStat = await fsPromises.stat(resolvedExtra);
-          } catch {
-            throw new Error(`add_dirs directory does not exist: ${resolvedExtra}`);
-          }
-          if (!extraStat.isDirectory()) {
-            throw new Error(`add_dirs path is not a directory: ${resolvedExtra}`);
-          }
+          await assertDirectoryExists(resolvedExtra, 'add_dirs directory', 'add_dirs path');
           addDirs.push(resolvedExtra);
         }
       }

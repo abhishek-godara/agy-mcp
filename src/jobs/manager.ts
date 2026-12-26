@@ -241,6 +241,25 @@ export function validateAgyFlagValue(
   return trimmed;
 }
 
+/**
+ * Verifies that a path exists on disk and is a directory.
+ */
+export async function assertDirectoryExists(
+  dirPath: string,
+  missingLabel: string,
+  notDirectoryLabel: string
+): Promise<void> {
+  let stat;
+  try {
+    stat = await fsPromises.stat(dirPath);
+  } catch {
+    throw new Error(`${missingLabel} does not exist: ${dirPath}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`${notDirectoryLabel} is not a directory: ${dirPath}`);
+  }
+}
+
 function appendCommonCliFlags(args: string[], params: AgyCommonCliFlags): void {
   if (params.sandbox) {
     args.push('--sandbox');
@@ -426,15 +445,7 @@ export class JobManager {
       this.config.allowedWorkspaceRoot
     );
 
-    let dirStat;
-    try {
-      dirStat = await fsPromises.stat(resolvedProjectPath);
-    } catch {
-      throw new Error(`Project directory does not exist: ${resolvedProjectPath}`);
-    }
-    if (!dirStat.isDirectory()) {
-      throw new Error(`project_path is not a directory: ${resolvedProjectPath}`);
-    }
+    await assertDirectoryExists(resolvedProjectPath, 'Project directory', 'project_path');
 
     const model = this.validateModel(params.model);
     const mode = this.validateMode(params.mode);
@@ -454,15 +465,7 @@ export class JobManager {
       addDirs = [];
       for (const rawDir of params.add_dirs) {
         const resolvedExtra = assertInsideRoot(rawDir, this.config.allowedWorkspaceRoot);
-        let extraStat;
-        try {
-          extraStat = await fsPromises.stat(resolvedExtra);
-        } catch {
-          throw new Error(`add_dirs directory does not exist: ${resolvedExtra}`);
-        }
-        if (!extraStat.isDirectory()) {
-          throw new Error(`add_dirs path is not a directory: ${resolvedExtra}`);
-        }
+        await assertDirectoryExists(resolvedExtra, 'add_dirs directory', 'add_dirs path');
         addDirs.push(resolvedExtra);
       }
     }
@@ -965,15 +968,7 @@ export class JobManager {
     }
   }
 
-  private async handleTimeout(record: InternalJobRecord): Promise<void> {
-    if (record.settled || record.cancelRequested) {
-      return;
-    }
-    record.timedOut = true;
-    record.timeoutHandle = null;
-    record.logs.push(
-      `[bridge:timeout] Task timed out after ${this.taskTimeoutMs}ms; terminating process tree`
-    );
+  private async terminateAndSettleJob(record: InternalJobRecord): Promise<void> {
     if (record.child) {
       await this.killChildProcessTree(record.child);
       await this.waitForChildClose(record, PROCESS_CLOSE_WAIT_TIMEOUT_MS);
@@ -983,6 +978,18 @@ export class JobManager {
       this.resolveCloseWaiters(record);
       this.drainQueue();
     }
+  }
+
+  private async handleTimeout(record: InternalJobRecord): Promise<void> {
+    if (record.settled || record.cancelRequested) {
+      return;
+    }
+    record.timedOut = true;
+    record.timeoutHandle = null;
+    record.logs.push(
+      `[bridge:timeout] Task timed out after ${this.taskTimeoutMs}ms; terminating process tree`
+    );
+    await this.terminateAndSettleJob(record);
   }
 
   private drainQueue(): void {
@@ -1026,8 +1033,9 @@ export class JobManager {
     return Math.max(0, endMs - record.startedAtMs);
   }
 
-  private toJobStatus(record: InternalJobRecord, tailLines?: number): JobStatusResult {
-    const limit = tailLines ?? DEFAULT_TAIL_LINES;
+  private toBaseJobFields(
+    record: InternalJobRecord
+  ): Omit<JobSummaryItem, 'prompt_preview'> {
     return {
       job_id: record.id,
       status: record.status,
@@ -1041,13 +1049,20 @@ export class JobManager {
       finished_at: record.finishedAt,
       duration_ms: this.computeDurationMs(record),
       exit_code: record.exitCode,
+      ...(record.status === 'quota_exceeded' && record.quotaMessage
+        ? { quota_message: record.quotaMessage }
+        : {}),
+    };
+  }
+
+  private toJobStatus(record: InternalJobRecord, tailLines?: number): JobStatusResult {
+    const limit = tailLines ?? DEFAULT_TAIL_LINES;
+    return {
+      ...this.toBaseJobFields(record),
       signal: record.signal,
       conversation_id: record.conversationId,
       summary: record.summary,
       error: record.error,
-      ...(record.status === 'quota_exceeded' && record.quotaMessage
-        ? { quota_message: record.quotaMessage }
-        : {}),
       tail_lines: record.logs.tail(limit),
       total_log_lines: record.logs.totalPushed,
     };
@@ -1082,22 +1097,8 @@ export class JobManager {
     const tasks: JobSummaryItem[] = Array.from(this.jobs.values())
       .sort((a, b) => b.createdAtMs - a.createdAtMs)
       .map((record) => ({
-        job_id: record.id,
-        status: record.status,
-        project_path: record.projectPath,
+        ...this.toBaseJobFields(record),
         prompt_preview: record.promptPreview,
-        mode: record.mode,
-        sandbox: record.sandbox,
-        ...(record.model ? { model: record.model } : {}),
-        ...(record.effort ? { effort: record.effort } : {}),
-        created_at: record.createdAt,
-        started_at: record.startedAt,
-        finished_at: record.finishedAt,
-        duration_ms: this.computeDurationMs(record),
-        exit_code: record.exitCode,
-        ...(record.status === 'quota_exceeded' && record.quotaMessage
-          ? { quota_message: record.quotaMessage }
-          : {}),
       }));
 
     return { counts, tasks };
@@ -1141,15 +1142,7 @@ export class JobManager {
     record.logs.push('[bridge] Cancellation requested; terminating process tree');
 
     record.cancelPromise = (async () => {
-      if (record.child) {
-        await this.killChildProcessTree(record.child);
-        await this.waitForChildClose(record, PROCESS_CLOSE_WAIT_TIMEOUT_MS);
-      }
-      if (!record.settled) {
-        this.finalizeJob(record, null, 'SIGKILL');
-        this.resolveCloseWaiters(record);
-        this.drainQueue();
-      }
+      await this.terminateAndSettleJob(record);
       return this.toJobStatus(record);
     })();
 
