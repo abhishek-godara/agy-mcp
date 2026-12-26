@@ -22,6 +22,11 @@ import {
 import { atomicWriteFile, backupFile, executableOrAliasExists } from '../utils/fs-safe.js';
 import { maskSensitiveString } from '../utils/logger.js';
 import { execWindowsTaskkill, killProcessTree } from '../utils/process-kill.js';
+import {
+  SHELL_CONTROL_KEYS,
+  SHELL_TYPES,
+  ShellSessionManager,
+} from '../shell/session-manager.js';
 import { execNativeGuiHelper, WindowTargetFields, type GuiHelperExecFn } from './gui-tools.js';
 import { cleanHelperRecord, jsonResult } from './tool-result.js';
 
@@ -47,6 +52,7 @@ export interface WindowsToolsDeps {
   helperBin?: string;
   execGuiHelper?: GuiHelperExecFn;
   execShell?: ShellExecFn;
+  shellSessionManager?: ShellSessionManager;
 }
 
 const DISALLOWED_APP_BINARIES = new Set([
@@ -400,11 +406,57 @@ function globPatternToRegex(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, 'i');
 }
 
+function assertShellSessionInputSafe(rawText: string, confirm: boolean | undefined): void {
+  const stripped = rawText.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+  const trimmedFull = stripped.trim();
+  if (!trimmedFull) {
+    return;
+  }
+
+  const samples = new Set<string>([trimmedFull]);
+  for (const line of stripped.split(/\r\n|\r|\n/)) {
+    const trimmedLine = line.trim();
+    if (trimmedLine.length > 0) {
+      samples.add(trimmedLine);
+    }
+  }
+
+  const confirmReasons: string[] = [];
+  for (const sample of samples) {
+    const verdict = inspectShellCommand(sample);
+    if (!verdict.allowed) {
+      throw new Error(`Blocked unsafe command: ${verdict.blockedReason}`);
+    }
+    if (verdict.requiresConfirm) {
+      for (const reason of verdict.reasons) {
+        if (!confirmReasons.includes(reason)) {
+          confirmReasons.push(reason);
+        }
+      }
+    }
+  }
+
+  if (confirmReasons.length > 0 && confirm !== true) {
+    throw new Error(
+      `Command triggers destructive/mutating guardrails (${confirmReasons.join(
+        ', '
+      )}); re-run with confirm: true if intended.`
+    );
+  }
+}
+
 export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps): void {
   const { config } = deps;
   const runHelper: GuiHelperExecFn =
     deps.execGuiHelper ?? ((payload) => execNativeGuiHelper(payload, deps.helperBin));
   const runShell: ShellExecFn = deps.execShell ?? defaultRunShell;
+  let localShellSessionManager: ShellSessionManager | undefined = deps.shellSessionManager;
+  const getShellSessionManager = (): ShellSessionManager => {
+    if (!localShellSessionManager) {
+      localShellSessionManager = new ShellSessionManager({ config });
+    }
+    return localShellSessionManager;
+  };
 
   const guarded = createGuardedRunner(config, 'os');
 
@@ -694,6 +746,225 @@ export function registerWindowsTools(server: McpServer, deps: WindowsToolsDeps):
             confirmed: Boolean(confirm),
             ...res,
           });
+        }
+      )
+  );
+
+  server.registerTool(
+    'win_shell_session',
+    {
+      title: 'Manage Persistent Interactive Windows ConPTY Shell Sessions',
+      description:
+        'Start, interact with, paginate output from, list, and terminate persistent Windows ConPTY shell sessions (powershell, pwsh, cmd) for dev servers, REPLs, SSH, and interactive CLIs. Enforces admin ACL, kill switch, path safety, command inspection, secret redaction, and bounded output buffering.',
+      inputSchema: {
+        action: z
+          .enum(['start', 'write', 'read', 'list', 'terminate'])
+          .describe('Session lifecycle action: start, write, read, list, or terminate'),
+        session_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Target session ID (required for write, read, and terminate)'),
+        shell: z
+          .enum(SHELL_TYPES)
+          .optional()
+          .default('powershell')
+          .describe('Shell type for action="start" (powershell, pwsh, or cmd)'),
+        working_dir: z
+          .string()
+          .optional()
+          .describe('Working directory for action="start" (defaults to allowedWorkspaceRoot; validated against blocked paths)'),
+        command: z
+          .string()
+          .max(8000)
+          .optional()
+          .describe('Optional initial command to run on action="start"'),
+        input: z
+          .string()
+          .max(8000)
+          .optional()
+          .describe('Text input to send to stdin on action="write"'),
+        control_key: z
+          .enum(SHELL_CONTROL_KEYS)
+          .optional()
+          .describe('Optional control sequence to send on action="write" (ctrl_c, ctrl_d, ctrl_z, ctrl_l, enter, tab, escape)'),
+        append_newline: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Automatically append carriage return after input on action="write" (default true)'),
+        cols: z
+          .number()
+          .int()
+          .min(20)
+          .max(500)
+          .optional()
+          .default(120)
+          .describe('Optional PTY column width for action="start" (default 120)'),
+        rows: z
+          .number()
+          .int()
+          .min(5)
+          .max(200)
+          .optional()
+          .default(30)
+          .describe('Optional PTY row height for action="start" (default 30)'),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(15000)
+          .optional()
+          .describe('Brief wait in ms for initial output on start (default 500) or newly captured output on write (default 300)'),
+        offset: z
+          .number()
+          .int()
+          .optional()
+          .describe('Line offset for action="read" (0-based logical line index, or negative tail offset such as -50)'),
+        length: z
+          .number()
+          .int()
+          .min(1)
+          .max(5000)
+          .optional()
+          .describe('Maximum number of lines to return on action="read" (default 200)'),
+        status: z
+          .enum(['all', 'running', 'exited', 'terminated'])
+          .optional()
+          .default('all')
+          .describe('Optional status filter for action="list"'),
+        confirm: z
+          .boolean()
+          .optional()
+          .describe('Required true for destructive/mutating commands on action="start" or action="write"'),
+      },
+    },
+    async ({
+      action,
+      session_id,
+      shell,
+      working_dir,
+      command,
+      input,
+      control_key,
+      append_newline,
+      cols,
+      rows,
+      wait_ms,
+      offset,
+      length,
+      status,
+      confirm,
+    }) =>
+      guarded(
+        'win_shell_session',
+        {
+          category: 'os',
+          action,
+          target: session_id ?? (command ? command.slice(0, 120) : shell ?? 'powershell'),
+          confirm,
+          mutating: true,
+          requireAdmin: true,
+          ...(session_id ? { sessionId: session_id } : {}),
+          ...(working_dir ? { workingDir: working_dir } : {}),
+          requestDetails: {
+            action,
+            ...(session_id ? { session_id } : {}),
+            ...(action === 'start' ? { shell: shell ?? 'powershell', cols: cols ?? 120, rows: rows ?? 30 } : {}),
+            ...(working_dir ? { working_dir } : {}),
+            ...(command ? { command: command.slice(0, 500) } : {}),
+            ...(input ? { input: input.slice(0, 500) } : {}),
+            ...(control_key ? { control_key } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+            ...(length !== undefined ? { length } : {}),
+          },
+        },
+        async (caller) => {
+          const manager = getShellSessionManager();
+
+          switch (action) {
+            case 'start': {
+              if (command !== undefined && command.length > 0) {
+                assertShellSessionInputSafe(command, confirm);
+              }
+              const cwd = working_dir
+                ? assertCallerPathAllowed(caller, working_dir, config)
+                : config.allowedWorkspaceRoot;
+              const started = await manager.startSession({
+                shell: shell ?? 'powershell',
+                cwd,
+                ...(command !== undefined ? { command } : {}),
+                cols: cols ?? 120,
+                rows: rows ?? 30,
+                ...(wait_ms !== undefined ? { waitMs: wait_ms } : {}),
+              });
+              return jsonResult({
+                action,
+                confirmed: Boolean(confirm),
+                ...started,
+              });
+            }
+
+            case 'write': {
+              if (!session_id) {
+                throw new Error('session_id is required when action="write".');
+              }
+              if ((input === undefined || input.length === 0) && !control_key) {
+                throw new Error('Provide either input or control_key when action="write".');
+              }
+              if (input !== undefined && input.length > 0) {
+                assertShellSessionInputSafe(input, confirm);
+              }
+              const written = await manager.writeSession({
+                sessionId: session_id,
+                ...(input !== undefined ? { input } : {}),
+                ...(control_key !== undefined ? { controlKey: control_key } : {}),
+                appendNewline: append_newline ?? true,
+                ...(wait_ms !== undefined ? { waitMs: wait_ms } : {}),
+              });
+              return jsonResult({
+                action,
+                confirmed: Boolean(confirm),
+                ...written,
+              });
+            }
+
+            case 'read': {
+              if (!session_id) {
+                throw new Error('session_id is required when action="read".');
+              }
+              const read = manager.readSession({
+                sessionId: session_id,
+                ...(offset !== undefined ? { offset } : {}),
+                ...(length !== undefined ? { length } : {}),
+              });
+              return jsonResult({
+                action,
+                ...read,
+              });
+            }
+
+            case 'list': {
+              const listed = manager.listSessions({
+                status: status ?? 'all',
+              });
+              return jsonResult({
+                action,
+                ...listed,
+              });
+            }
+
+            case 'terminate': {
+              if (!session_id) {
+                throw new Error('session_id is required when action="terminate".');
+              }
+              const terminated = await manager.terminateSession(session_id);
+              return jsonResult({
+                action,
+                ...terminated,
+              });
+            }
+          }
         }
       )
   );

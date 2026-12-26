@@ -12,6 +12,7 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { config as defaultConfig, type AppConfig } from './config.js';
 import { JobManager } from './jobs/manager.js';
 import { createAgyMcpServer } from './mcp-server.js';
+import { ShellSessionManager } from './shell/session-manager.js';
 import {
   applyCorsHeaders,
   extractHostnameFromHostHeader,
@@ -38,6 +39,7 @@ interface ActiveMcpSession {
 export interface BridgeAppOptions {
   config?: AppConfig;
   jobManager?: JobManager;
+  shellSessionManager?: ShellSessionManager;
   rateLimit?: OAuthRouterOptions['rateLimit'];
   execAgyVersion?: () => Promise<string>;
 }
@@ -46,6 +48,7 @@ export interface BridgeAppContext {
   app: Express;
   config: AppConfig;
   jobManager: JobManager;
+  shellSessionManager: ShellSessionManager;
   oauthProvider: AgyOAuthProvider;
   oauthStore: OAuthStore;
   close: () => Promise<void>;
@@ -171,6 +174,8 @@ function extractSessionIdHeader(
 export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContext {
   const resolvedConfig = options.config ?? defaultConfig;
   const jobManager = options.jobManager ?? new JobManager({ config: resolvedConfig });
+  const shellSessionManager =
+    options.shellSessionManager ?? new ShellSessionManager({ config: resolvedConfig });
   const oauthProvider = createOAuthProvider(resolvedConfig);
   const oauthStore = oauthProvider.store;
   const providerInitPromise = oauthProvider.initialize().catch((err: unknown) => {
@@ -314,6 +319,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
     const server = createAgyMcpServer({
       config: resolvedConfig,
       jobManager,
+      shellSessionManager,
       execAgyVersion: options.execAgyVersion,
     });
 
@@ -424,6 +430,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
       );
 
       await jobManager.cancelAll();
+      await shellSessionManager.shutdown();
       await providerInitPromise;
     })();
     return closePromise;
@@ -433,6 +440,7 @@ export function createBridgeApp(options: BridgeAppOptions = {}): BridgeAppContex
     app,
     config: resolvedConfig,
     jobManager,
+    shellSessionManager,
     oauthProvider,
     oauthStore,
     close,

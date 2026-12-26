@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { AppConfig } from './config.js';
 import type { JobManager } from './jobs/manager.js';
+import type { ShellSessionManager } from './shell/session-manager.js';
 import { runWithToolExtra } from './security/caller-context.js';
 import { registerAgentTools } from './tools/agent-tools.js';
 import { registerAgyCliTools, type AgyCliToolsDeps } from './tools/agy-cli-tools.js';
@@ -16,6 +17,7 @@ import { registerWindowsTools, type ShellExecFn } from './tools/windows-tools.js
 export interface CreateAgyMcpServerDeps {
   config: AppConfig;
   jobManager: JobManager;
+  shellSessionManager?: ShellSessionManager;
   execAgyVersion?: () => Promise<string>;
   guiHelperBin?: string;
   execGuiHelper?: GuiHelperExecFn;
@@ -83,6 +85,7 @@ function sanitizeListToolsResponse(result: unknown): unknown {
 export function createAgyMcpServer({
   config,
   jobManager,
+  shellSessionManager,
   execAgyVersion,
   guiHelperBin,
   execGuiHelper,
@@ -124,7 +127,7 @@ export function createAgyMcpServer({
         '- Silent headless execution (`start_agent_task` + `get_task_status`): Main Admin only when `AGY_STRICT_VISIBLE_MODE=false`.',
         '',
         'DIRECT WINDOWS OS & GUI AUTOMATION (MAIN ADMIN ONLY WHEN ACLS ENABLED):',
-        '- Direct OS process/shell tools (`win_shell_exec`, `win_process_*`, `win_clipboard`, `win_system_info`), app/window automation (`agy_gui_*`, `win_app_launch`, `win_window_manage`), and cross-workspace `win_fs_*` are reserved for the Main Admin account (`role="admin"`). Restricted clients can only use `win_fs_*` / `git_*` / `list_projects` inside their assigned `allowed_folders`.',
+        '- Direct OS process/shell tools (`win_shell_exec`, `win_shell_session`, `win_process_*`, `win_clipboard`, `win_system_info`), app/window automation (`agy_gui_*`, `win_app_launch`, `win_window_manage`), and cross-workspace `win_fs_*` are reserved for the Main Admin account (`role="admin"`). Restricted clients can only use `win_fs_*` / `git_*` / `list_projects` inside their assigned `allowed_folders`.',
         '- Keep screenshots opt-in (`include_screenshot=false` by default), pass `confirm=true` only for explicitly requested destructive operations, and inspect audit/exchange logs with `agy_cli_access_control(action="logs")` or `win_safety_control(action="audit_tail")`.',
       ].join('\n'),
     }
@@ -198,6 +201,7 @@ export function createAgyMcpServer({
     ...(guiHelperBin ? { helperBin: guiHelperBin } : {}),
     ...(execGuiHelper ? { execGuiHelper } : {}),
     ...(execShell ? { execShell } : {}),
+    ...(shellSessionManager ? { shellSessionManager } : {}),
   });
 
   return server;
