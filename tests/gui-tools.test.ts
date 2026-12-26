@@ -452,7 +452,128 @@ describe('Antigravity Desktop GUI Control Tools', () => {
     })) as CallToolResult;
     expect(badOpenPrompt.isError).toBe(true);
 
+    const negativeDisplay = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: { display: -1 },
+    })) as CallToolResult;
+    expect(negativeDisplay.isError).toBe(true);
+
+    const invertedRegionX = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: { region: { left: 500, top: 100, right: 500, bottom: 400 } },
+    })) as CallToolResult;
+    expect(invertedRegionX.isError).toBe(true);
+
+    const invertedRegionY = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: { region: { left: -1920, top: 600, right: -1000, bottom: 200 } },
+    })) as CallToolResult;
+    expect(invertedRegionY.isError).toBe(true);
+
     expect(called).toBe(false);
+  });
+
+  it('forwards display and region parameters and emits coordinateMapping metadata for negative-origin captures', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const client = await setupGuiClient(async (payload) => {
+      calls.push(payload);
+      if (payload.display === 1) {
+        return {
+          ok: true,
+          imageBase64: 'bW9uaXRvci0xLWpwZWc=',
+          mimeType: 'image/jpeg',
+          byteLength: 14,
+          originX: -1920,
+          originY: 0,
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          capturedWidth: 1440,
+          capturedHeight: 810,
+          scaleX: 1920 / 1440,
+          scaleY: 1080 / 810,
+          window: {
+            hwnd: 0,
+            title: 'Display 1 (\\\\.\\DISPLAY2)',
+            isDesktop: true,
+            monitorDevice: '\\\\.\\DISPLAY2',
+            bounds: { left: -1920, top: 0, width: 1920, height: 1080 },
+          },
+        };
+      }
+      return {
+        ok: true,
+        imageBase64: 'cmVnaW9uLWpwZWc=',
+        mimeType: 'image/png',
+        byteLength: 11,
+        capturedWidth: 400,
+        capturedHeight: 300,
+        scaleX: 1,
+        scaleY: 1,
+        window: {
+          hwnd: 0,
+          title: 'Windows Virtual Desktop',
+          isDesktop: true,
+          bounds: { left: 100, top: 200, width: 400, height: 300 },
+        },
+      };
+    });
+
+    const displayRes = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: { display: 1, max_width: 1440 },
+    })) as CallToolResult;
+    expect(displayRes.isError).toBeFalsy();
+    expect(calls.at(-1)).toMatchObject({
+      action: 'screenshot',
+      display: 1,
+      maxWidth: 1440,
+    });
+    const displayStructured = displayRes.structuredContent as Record<string, unknown>;
+    expect(displayStructured.coordinateMapping).toEqual({
+      originX: -1920,
+      originY: 0,
+      scaleX: 1920 / 1440,
+      scaleY: 1080 / 810,
+      hasNegativeOrigin: true,
+      formula: 'screenX = originX + imageX * scaleX, screenY = originY + imageY * scaleY',
+    });
+
+    const regionRes = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: {
+        region: { left: 100, top: 200, right: 500, bottom: 500 },
+        format: 'png',
+      },
+    })) as CallToolResult;
+    expect(regionRes.isError).toBeFalsy();
+    expect(calls.at(-1)).toMatchObject({
+      action: 'screenshot',
+      region: { left: 100, top: 200, right: 500, bottom: 500 },
+      format: 'png',
+    });
+    const regionStructured = regionRes.structuredContent as Record<string, unknown>;
+    expect(regionStructured.coordinateMapping).toEqual({
+      originX: 100,
+      originY: 200,
+      scaleX: 1,
+      scaleY: 1,
+      hasNegativeOrigin: false,
+      formula: 'screenX = originX + imageX * scaleX, screenY = originY + imageY * scaleY',
+    });
+
+    const displayAndRegionRes = (await client.callTool({
+      name: 'agy_gui_screenshot',
+      arguments: {
+        display: 1,
+        region: { left: -1920, top: 0, right: -960, bottom: 540 },
+      },
+    })) as CallToolResult;
+    expect(displayAndRegionRes.isError).toBeFalsy();
+    expect(calls.at(-1)).toMatchObject({
+      action: 'screenshot',
+      display: 1,
+      region: { left: -1920, top: 0, right: -960, bottom: 540 },
+    });
   });
 
   it('executes compiled native agy-gui-helper.exe list_windows on Windows', async () => {
